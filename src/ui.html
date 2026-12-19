@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Two theme colours, one per scheme, and no single one that has to guess: an
+     installed app's status bar is painted from these, so one hardcoded value
+     would put a dark bar over a light page (or the reverse) until the reader
+     changed their phone. The manifest deliberately carries no `theme_color`
+     for the same reason — an installed app's chrome cannot express a scheme
+     variant, so it would override both of these. -->
+<meta name="theme-color" content="#eef1f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1116" media="(prefers-color-scheme: dark)">
+<meta name="description" content="Two-player chess on one device, with legal-move highlights, a move list and undo, that works offline.">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Chess</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<!-- The SVG is the icon: the committed source of truth, scaled by the browser.
+     The PNGs beside it are rasterized from this same file at build time, for
+     the manifest and for iOS. -->
+<link rel="icon" href="./icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="./icon-192.png">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header>
+  <h1>Chess</h1>
+</header>
+
+<!-- The board. Eight by eight, filled once by the app with one button per
+     square; nothing about an arrangement of pieces is meaningful in static
+     markup, and every square is a real button so a keyboard and a screen
+     reader can play the game too. The coordinates live on the squares, in
+     their labels, rather than in a second ring of cells the board would have
+     to shrink for. -->
+<div class="board-wrap">
+  <div id="board" role="group" aria-label="Chess board"></div>
+</div>
+
+<!-- The one line the game speaks: whose move it is, check, and how the game
+     ended. Filled from the state before the first paint, so it never ships
+     with text the app then contradicts. -->
+<p id="status" role="status" aria-live="polite"></p>
+
+<!-- The moves so far, one line per full move. The panel scrolls on its own;
+     the page never does. -->
+<section class="history">
+  <h2 class="history-title">Moves</h2>
+  <ol id="moves"></ol>
+</section>
+
+<div class="tools">
+  <button id="new" type="button">New game</button>
+  <button id="undo" type="button">Undo</button>
+  <button id="resign" type="button">Resign</button>
+  <button id="flip" type="button">Flip board</button>
+</div>
+
+<p id="error" role="alert" hidden></p>
+
+<noscript>Chess needs JavaScript enabled. Turn it on and reload to play.</noscript>
+<!-- The one script in the document: it hands over to the generated bindings
+     and does nothing else. No state, no rendering, no event handling —
+     everything below the import is the failure message for the case where the
+     app never loads, which is a real case worth saying something about. -->
+<script type="module">
+import('./app.js').then(m => m.default()).catch(error => {
+  const box = document.getElementById('error');
+  box.hidden = false;
+  box.textContent = 'Chess could not start. Reload the page, or check your connection. ' + error;
+});
+</script>
+</body>
+</html>

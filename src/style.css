@@ -1,0 +1,332 @@
+/* One palette, in two schemes, and dark is the default rather than the
+   override. That is the family convention and it is deliberate: `color-scheme`
+   names the scheme the page is *drawn* in, so a reader who has chosen nothing
+   gets the one the app was designed in, and a reader who has chosen gets
+   theirs. Nothing here consults a script, so the choice is made before the
+   first paint.
+
+   The board squares are the same two wood tones in both schemes. A chessboard
+   is a physical object, not a themed surface: a dark-mode board would be a
+   different board, and this app is the table around it. */
+:root {
+  color-scheme: dark;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --bg: #0e1116;
+  --surface: #161b22;
+  --surface-2: #1c232c;
+  --fg: #e6edf3;
+  --muted: #8b949e;
+  --line: #242c37;
+  --line-strong: #414d5e;
+  --accent: #5fd38a;
+  --accent-ink: #06170e;
+  --focus: #79b8ff;
+  --danger: #ff7b72;
+  --square-light: #ecd9b8;
+  --square-dark: #a88a5f;
+  --square-ink: #241d13;
+  --sel: #ffd166;
+  --dest: #43a567;
+  --last: rgb(95 211 138 / 42%);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #eef1f3;
+    --surface: #ffffff;
+    --surface-2: #f6f8f9;
+    --fg: #1c2128;
+    --muted: #57606a;
+    --line: #d7dde4;
+    --line-strong: #8c959f;
+    --accent: #0b7a43;
+    --accent-ink: #ffffff;
+    --focus: #0a5bd3;
+    --danger: #b3261e;
+    --square-light: #f0dfc0;
+    --square-dark: #b0906a;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html { height: 100%; }
+
+/* The page is exactly one screen and never scrolls. The board takes whatever
+   height the chrome does not need, and fits its squares into it. */
+body {
+  margin: 0;
+  height: 100dvh;
+  overflow: hidden;
+  padding: max(.4rem, env(safe-area-inset-top)) max(.5rem, env(safe-area-inset-right))
+           max(.4rem, env(safe-area-inset-bottom)) max(.5rem, env(safe-area-inset-left));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: .35rem;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.35;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+}
+
+header, #status, .history, .tools, #error {
+  width: 100%;
+  max-width: var(--page, 30rem);
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .6rem;
+  padding: 0 .25rem;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.02rem;
+  font-weight: 650;
+  letter-spacing: .01em;
+}
+
+.turn {
+  color: var(--muted);
+  font-size: .78rem;
+  font-weight: 600;
+}
+
+/* The table: the panel the board is laid out in, with the height nothing else
+   claimed. */
+.board-wrap {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: var(--page, 30rem);
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: .7rem;
+  background: var(--surface);
+  padding: .4rem;
+}
+
+/* The board itself: a square that fits the room left over, whether the screen
+   is tall or wide. `min()` of the width and the height, less the wrap's own
+   padding, so the squares never push the page into a scroll. */
+#board {
+  width: min(100%, 100cqh);
+  aspect-ratio: 1;
+  max-width: 100%;
+  max-height: 100%;
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  grid-template-rows: repeat(8, 1fr);
+  border: 2px solid var(--line-strong);
+  border-radius: .35rem;
+  overflow: hidden;
+}
+
+.board-wrap { container-type: size; }
+
+/* A square is a button: taps work, keyboards work, screen readers work. The
+   glyph is sized from the square, so the whole set scales with the board. */
+.square {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  place-items: center;
+  font: inherit;
+  font-size: 3.2cqw;
+  line-height: 1;
+  color: var(--square-ink);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.square.light { background: var(--square-light); }
+.square.dark { background: var(--square-dark); }
+
+.square.white-piece { text-shadow: 0 0 1px currentColor; }
+.square.white-piece::after { content: ""; }
+
+/* White pieces on light squares still need to read as white: a thin dark
+   edge keeps the glyph from dissolving into the cream. */
+.square.white-piece {
+  color: #f4f0e8;
+  text-shadow:
+    0 0 2px rgb(0 0 0 / 85%),
+    0 0 1px rgb(0 0 0 / 85%);
+}
+
+.square:disabled { cursor: default; }
+
+/* The piece that is picked up. */
+.square.selected {
+  box-shadow: inset 0 0 0 3px var(--sel);
+}
+
+/* Where the held piece may legally land: a ring, and a dot in the middle for
+   an empty square, so the destinations read at a glance without covering the
+   piece standing there. */
+.square.dest {
+  box-shadow: inset 0 0 0 3px var(--dest);
+}
+
+.square.dest:empty::after {
+  content: "";
+  width: 22%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: var(--dest);
+}
+
+/* The move just played, so both players can see what changed. */
+.square.last {
+  background-image: linear-gradient(rgb(95 211 138 / 30%), rgb(95 211 138 / 30%));
+}
+
+/* The king in check. Red, because that is what it says. */
+.square.checked {
+  box-shadow: inset 0 0 0 3px var(--danger);
+  background-image: radial-gradient(rgb(255 123 114 / 55%), transparent 72%);
+}
+
+.square:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: -3px;
+}
+
+/* The live line: whose move, check, and how it ended. */
+#status {
+  margin: 0;
+  padding: 0 .25rem;
+  color: var(--fg);
+  font-size: .86rem;
+  font-weight: 600;
+  text-align: center;
+}
+
+/* The move list. It scrolls on its own; the newest line is where the game
+   is, so the panel is flipped to read bottom-up and the scroll starts at the
+   game. */
+.history {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  padding: .3rem .6rem;
+}
+
+.history-title {
+  margin: 0;
+  color: var(--muted);
+  font-size: .7rem;
+  font-weight: 600;
+  letter-spacing: .03em;
+  text-transform: uppercase;
+}
+
+#moves {
+  margin: 0;
+  padding: 0 0 0 1.1rem;
+  overflow-y: auto;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: .78rem;
+  line-height: 1.5;
+  white-space: pre;
+}
+
+/* Controls. One column per button, however wide the row is. */
+.tools {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: .35rem;
+}
+
+.tools button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  margin: 0;
+  padding: .4rem .5rem;
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: .5rem;
+  font: inherit;
+  font-size: .8rem;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: filter .15s, background .15s;
+}
+
+.tools button:hover { filter: brightness(1.08); }
+.tools button:active { filter: brightness(.92); }
+
+.tools button:disabled {
+  opacity: .42;
+  cursor: default;
+  filter: none;
+}
+
+#error {
+  margin: 0;
+  padding-top: .4rem;
+  border-top: 1px solid var(--line);
+  color: var(--danger);
+  font-size: .76rem;
+}
+
+/* Never remove a focus ring without replacing it with something at least as
+   visible. */
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+
+@media (max-width: 30rem) {
+  body { font-size: 13px; }
+  .tools button { font-size: .76rem; }
+  #status { font-size: .8rem; }
+}
+
+/* A short, wide screen — a phone on its side — where the height is the scarce
+   side: the move list steps aside and the board keeps the whole height. The
+   controls stay a row, because a row of four short buttons is shorter than
+   the list it replaces. */
+@media (orientation: landscape) and (max-height: 34rem) {
+  .history {
+    position: absolute;
+    right: .5rem;
+    top: 3rem;
+    bottom: 4.6rem;
+    width: 9.5rem;
+    z-index: 2;
+    background: var(--surface-2);
+    box-shadow: 0 6px 24px rgb(0 0 0 / 35%);
+  }
+  body { position: relative; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

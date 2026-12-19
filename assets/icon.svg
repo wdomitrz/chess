@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Chess">
+  <!-- The icon: a knight, facing left, on its plinth.
+
+       The drawing sits inside the maskable safe zone. Android crops an
+       installed app's icon with whatever mask the launcher uses — a circle, a
+       squircle, a rounded square — and only the middle 80% of the image is
+       guaranteed to survive it, so the knight is drawn within roughly the
+       central 380 of these 512 and nothing important touches an edge.
+
+       One colour, `#444444`, on a transparent ground — the whole family's
+       icon colour, which every app in the family shares and the template
+       pins. A static icon is drawn on surfaces it cannot know, so the bar is
+       the 3:1 for a graphical object rather than the 4.5:1 for text:
+       `#444444` reaches 8.28:1 on a white launcher and 1.95:1 on a near-black
+       one — below it on dark, a deliberate trade the family makes for one
+       colour everywhere. Every install icon is rasterized from this file at
+       build time; this is the source of truth, never a PNG.
+
+       The silhouette is the classic Staunton knight profile: the muzzle with
+       its open mouth at the upper left, two ears on top, the neck sweeping
+       down into the base, and the plinth under it all. The eye is a hole, cut
+       with even-odd fill, not a second colour. -->
+  <path fill="#444444" fill-rule="evenodd" d="
+    M 160 396
+    C 150 320 136 278 106 244
+    C 96 232 84 226 74 226
+    L 70 214
+    L 92 210
+    C 88 202 82 194 76 188
+    L 96 178
+    C 104 158 124 128 154 106
+    L 176 70
+    L 196 104
+    L 222 62
+    L 238 108
+    C 280 134 306 182 314 236
+    C 322 290 326 344 326 396
+    L 358 396
+    Q 368 396 368 406
+    L 368 438
+    Q 368 450 356 450
+    L 152 450
+    Q 140 450 140 438
+    L 140 406
+    Q 140 396 150 396
+    Z
+    M 190 190
+    A 13 13 0 1 0 190 164
+    A 13 13 0 1 0 190 190
+    Z"/>
+</svg>
