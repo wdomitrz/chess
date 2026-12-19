@@ -81,12 +81,21 @@ header, #status, .history, .tools, #error {
   max-width: var(--page, 30rem);
 }
 
+/* The caption above the board is not worth its pixels: the install names
+   the app, and the board is what the screen is for. The header stays in
+   the markup — it labels the board region — but takes no visible room.
+   The recipe is the .visually-hidden one below; restated here so the
+   caption's retirement is one rule a reader of the diff can see. */
 header {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: .6rem;
-  padding: 0 .25rem;
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
 h1 {
