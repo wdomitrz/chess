@@ -12,7 +12,14 @@ master through the tool's `release`; nothing is ever pushed by hand.
 
     src/chess.rs     the rules engine: Position, Game, Move, SAN, storage.
                      No web-sys, no js-sys, no wasm-bindgen — plain `cargo
-                     test` runs its 60 tests on the host.
+                     test` runs its 79 tests on the host.
+    src/link.rs      the two-device protocol, plain Rust: the connection-code
+                     format (compact SDP → bytes → base64url), the minimal
+                     SDP rebuilt from a code, and the wire messages. 16 host
+                     tests, including every refusal.
+    src/rtc.rs       wasm-only: the browser side of the direct link (one
+                     RtcPeerConnection + data channel, the ICE wait, the
+                     code exchange). No DOM.
     src/ui.rs        the browser layer. Compiled only for wasm32. Every
                      document, localStorage and service-worker call lives
                      here and nowhere else.
@@ -58,6 +65,29 @@ master through the tool's `release`; nothing is ever pushed by hand.
 - **Board indexing** runs 0 = a8 .. 63 = h1 (FEN placement order). `wide()`
   is the one `u8`→`i8` widening; the colour helpers carry the direction
   (white pawns walk towards smaller indices).
+- **Two devices, no server.** A linked game is one WebRTC data channel
+  between the two browsers. The connection codes are the whole signalling
+  channel: each carries ICE ufrag/pwd, a DTLS SHA-256 fingerprint and the
+  gathered IPv4/mDNS candidates, packed to ~110 bytes and base64url-encoded
+  (~166 characters). `sdp_for` rebuilds the minimal SDP the far side opens
+  from those fields alone; nothing else in an SDP is used by a
+  data-channel-only connection. One STUN server is configured (Google's);
+  a blocked STUN still yields a host-only code that works on a LAN.
+- **The host is the authority; the guest asks.** Host = White, guest =
+  Black. The host sends the whole game (`Message::State`, the engine's own
+  stored form, rebuilt by replay on the guest) after every change; the guest
+  applies its own move optimistically and sends `Message::Move`/`Undo`/
+  `New`/`Resign`, and the host answers every request with a State. That
+  makes a lost, duplicated or refused message converge on the next state
+  instead of drifting. The undo button takes back only one's own move
+  (`Game::can_undo_as`); the guest's board is flipped (`App::flipped`), and
+  `data-square` is rewritten each render so a tap names the real square
+  whichever way up the board is.
+- **A resignation may come from either side.** Across a link the player who
+  is waiting may resign (`Game::resign_as`); the stored `v2` replay accepts
+  `rw`/`rb` for either colour for that reason (a flag `tw`/`tb` is still
+  only ever the side to move). `Game::flag_as` applies the other device's
+  time-out report.
 - **The icon** is a knight silhouette, one family colour `#444444` on a
   transparent ground, drawn inside the maskable safe zone. Its SHA-256 is
   pinned in `tests/shell.rs` and both workflows; the three must move
@@ -65,7 +95,7 @@ master through the tool's `release`; nothing is ever pushed by hand.
 
 ## What is tested
 
-- `src/chess.rs` (host, 75 tests): per-piece movement, pins, double check,
+- `src/chess.rs` (host, 79 tests): per-piece movement, pins, double check,
   check evasion, castling through/into attacked squares and every way a
   right dies, en passant (the one-move window, the removal, the horizontal
   pin trap), promotion (all four, both colours), mate/stalemate positions,
@@ -74,8 +104,16 @@ master through the tool's `release`; nothing is ever pushed by hand.
   refusals, undo (including across castling and en passant), the time
   controls (preset labels against their numbers, `format_time`, the anchored
   tick, increment, flagging on time, undo giving time back, and the `v2`
-  timed-storage round trip and every refusal).
-- `tests/shell.rs` (host, 33 tests): the committed shell's shape — one
+  timed-storage round trip and every refusal), undo over a link (only the
+  caller's own move), a resignation by either side, a time-out report, and
+  the time-control token round trip.
+- `src/link.rs` (host, 16 tests): SDP field extraction and refusals (no
+  ufrag/pwd/fingerprint/candidate, IPv6-only, TCP/relay candidates), the
+  code round trip and its size bound, wrapped codes, malformed codes and
+  trailing bytes, the rebuilt SDP's fields and its round trip through the
+  parser, every message round trip, malformed messages, and a state message
+  rebuilding the same game.
+- `tests/shell.rs` (host, 37 tests): the committed shell's shape — one
   script tag, the loader's exact job, no absolute URLs, no visible
   implementation vocabulary, the one allowed aria-label (the board's),
   44px targets, one-screen CSS, the dist/ file list derived from
@@ -98,6 +136,11 @@ browser.
 - **Per-piece move animation** — the board repaints in one pass; the
   family's card apps animate because a deal travels, a chess move does not
   need it.
+- **A linked game is still stored locally.** Both ends write the game under
+  `chess.game`, so a reload mid-link comes back as a local single-device
+  game (the link itself is not restored; reload the page and make a new
+  code). Nothing is lost position-wise, and a linked game that ends is
+  reopened exactly as it ended.
 
 ## Verification commands
 

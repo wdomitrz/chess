@@ -67,7 +67,34 @@
   <button id="new" type="button">New game</button>
   <button id="undo" type="button">Undo</button>
   <button id="resign" type="button">Resign</button>
+  <button id="link-open" type="button">Link game</button>
 </div>
+
+<!-- Playing across two devices without a server: the two browsers swap one
+     short code each way, by whatever chat the players already share, and then
+     talk directly. The dialog is the whole of that exchange; the board, the
+     clocks and the controls keep working underneath once it is closed. -->
+<dialog id="link-dialog" class="link">
+  <h2 class="link-title">Play on two devices</h2>
+  <p id="link-status" role="status" aria-live="polite"></p>
+  <div id="link-start" class="link-row">
+    <button id="link-create" type="button">Create a game code</button>
+    <button id="link-join" type="button">I have a code</button>
+  </div>
+  <div id="link-show" class="link-block" hidden>
+    <span id="link-show-label" class="link-label"></span>
+    <textarea id="link-code" rows="3" readonly></textarea>
+    <button id="link-copy" type="button">Copy code</button>
+  </div>
+  <div id="link-paste" class="link-block" hidden>
+    <label id="link-paste-label" class="link-label" for="link-entry"></label>
+    <textarea id="link-entry" rows="3"></textarea>
+    <button id="link-send" type="button">Connect</button>
+  </div>
+  <div class="link-row">
+    <button id="link-close" type="button">Close</button>
+  </div>
+</dialog>
 
 <p id="error" role="alert" hidden></p>
 

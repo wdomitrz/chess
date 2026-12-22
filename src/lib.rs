@@ -15,6 +15,10 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 pub mod chess;
+pub mod link;
+
+#[cfg(target_arch = "wasm32")]
+pub mod rtc;
 
 #[cfg(target_arch = "wasm32")]
 pub mod ui;

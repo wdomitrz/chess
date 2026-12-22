@@ -50,6 +50,23 @@ pub struct TimeControl {
     pub increment: Millis,
 }
 
+impl TimeControl {
+    /// Fields a stored timed game's header carries, and a link message's
+    /// control token: `initial+increment` in milliseconds.
+    #[must_use]
+    pub fn to_token(self) -> String {
+        format!("{}+{}", self.initial, self.increment)
+    }
+
+    /// The control a `initial+increment` token names, within the same bounds
+    /// a stored control must sit inside.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        let (initial, increment) = parse_control(token)?;
+        Some(Self { initial, increment })
+    }
+}
+
 /// One choice in the time-control selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimePreset {
@@ -1324,6 +1341,23 @@ impl Game {
         self.time_forfeit.is_none() && (!self.history.is_empty() || self.resigned.is_some())
     }
 
+    /// The colour that made the last recorded move, if any move was played.
+    #[must_use]
+    pub fn last_mover(&self) -> Option<Colour> {
+        self.history.last().map(Ply::mover)
+    }
+
+    /// Whether `colour` has a move of its own to take back.
+    ///
+    /// On one device the undo button belongs to whoever is to move and takes
+    /// back the last ply whoever made it ([`Game::can_undo`]). Across a link
+    /// each player may only take back their own move: a guest pressing undo
+    /// must never reach across and retract the host's move.
+    #[must_use]
+    pub fn can_undo_as(&self, colour: Colour) -> bool {
+        self.time_forfeit.is_none() && self.last_mover() == Some(colour)
+    }
+
     /// Take back one ply — or, when the last thing that happened was a
     /// resignation, take the resignation back. The clocks go back to where
     /// they were before the ply.
@@ -1344,6 +1378,38 @@ impl Game {
         if !self.is_over() {
             self.resigned = Some(self.pos.turn);
         }
+    }
+
+    /// A named side gives up, whoever is to move.
+    ///
+    /// The single-device `resign` is always the side to move, because that is
+    /// the only side with a hand on the board. Over a link the two players
+    /// are on different devices, so the player who presses Resign is named
+    /// explicitly and may be the one waiting. A side that has already ended
+    /// the game cannot resign it again.
+    pub fn resign_as(&mut self, colour: Colour) {
+        if !self.is_over() {
+            self.resigned = Some(colour);
+        }
+    }
+
+    /// A named side has run out of time.
+    ///
+    /// The ticking side reports its own flag over a link; the other device
+    /// applies the same ending so both boards stop together. The only clock
+    /// that can run out is the side to move's, so that is the only side this
+    /// accepts — a late, duplicated or misdirected report must not end a game
+    /// the stored form could not describe. The other device's reading of that
+    /// clock may still show a few milliseconds left (the two run their own
+    /// timers), so the report is taken on its word and the clock is set to
+    /// zero here too.
+    pub fn flag_as(&mut self, colour: Colour) -> bool {
+        if self.is_over() || self.control.is_none() || self.pos.turn != colour {
+            return false;
+        }
+        self.clock[colour.index()] = 0;
+        self.time_forfeit = Some(colour);
+        true
     }
 
     /// The move list, one string per full move: `1. e4 e5`.
@@ -1505,12 +1571,21 @@ impl Game {
                 return None;
             }
             if let Some((tag, side)) = parse_ending(token) {
-                if side != game.pos.turn {
-                    return None;
-                }
                 match tag {
+                    // A resignation may come from either side: on one device
+                    // the side to move gives up, and across a link the player
+                    // waiting may resign on their own device. Both are
+                    // recorded the same way and the outcome is the same
+                    // win for the other colour.
                     'r' => game.resigned = Some(side),
-                    _ => game.time_forfeit = Some(side),
+                    // A flag is only ever the side to move running out: that
+                    // is the only clock that runs.
+                    _ => {
+                        if side != game.pos.turn {
+                            return None;
+                        }
+                        game.time_forfeit = Some(side);
+                    }
                 }
                 ended = true;
                 continue;
@@ -2765,8 +2840,6 @@ mod tests {
             Some("v2 180000+2000 182000 180000 e2e4@180000 e2e4@180000"),
             // Tokens after the ending.
             Some("v2 180000+2000 180000 180000 e2e4@180000 rb e7e5@180000"),
-            // An ending for the wrong side.
-            Some("v2 180000+2000 182000 180000 e2e4@180000 rw"),
             // A time-forfeit ending for the wrong side: after e2e4 it is
             // the black side that could have run out, not white.
             Some("v2 180000+2000 182000 180000 e2e4@180000 tw"),
@@ -2785,6 +2858,74 @@ mod tests {
                 game.to_stored().is_none(),
                 "a fresh game writes nothing: {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn undo_over_a_link_takes_back_only_the_callers_own_move() {
+        let mut game = played(&["e2e4"]);
+        // Black is to move; the last mover is White.
+        assert_eq!(game.last_mover(), Some(Colour::White));
+        assert!(game.can_undo_as(Colour::White));
+        assert!(!game.can_undo_as(Colour::Black));
+        game.play_uci("e7e5").expect("legal");
+        assert_eq!(game.last_mover(), Some(Colour::Black));
+        assert!(game.can_undo_as(Colour::Black));
+        assert!(!game.can_undo_as(Colour::White));
+        // A fresh game has nothing for either side to take back.
+        assert_eq!(Game::new().last_mover(), None);
+        assert!(!Game::new().can_undo_as(Colour::White));
+    }
+
+    #[test]
+    fn either_side_may_resign_across_a_link() {
+        let mut game = played(&["e2e4"]);
+        // Black is to move, but it is White — waiting — who resigns.
+        game.resign_as(Colour::White);
+        assert_eq!(game.outcome(), Outcome::Won(Colour::Black));
+        assert_eq!(game.status_line(), "White resigned \u{b7} Black wins");
+        // And the stored form replays back to the same ending.
+        let stored = game.to_stored().expect("a move and an ending");
+        assert_eq!(Game::from_stored(Some(&stored)), game);
+    }
+
+    #[test]
+    fn a_time_out_report_ends_the_game_only_for_the_side_to_move() {
+        let mut game = timed("1+0");
+        game.play_uci("e2e4").expect("legal");
+        // Black is to move: a report that White flagged is refused.
+        assert!(!game.flag_as(Colour::White));
+        assert!(!game.is_over());
+        // The guest's device reports its own clock out while this one still
+        // shows a fraction left: the report is accepted on its word, the
+        // clock is zeroed here too, and both boards end the same game.
+        assert!(game.clock()[1] > 0);
+        assert!(game.flag_as(Colour::Black));
+        assert_eq!(game.outcome(), Outcome::Won(Colour::White));
+        assert_eq!(game.clock()[1], 0);
+        assert_eq!(
+            game.status_line(),
+            "Black ran out of time \u{b7} White wins"
+        );
+        // A duplicate report changes nothing.
+        assert!(!game.flag_as(Colour::Black));
+        // An untimed game cannot be flagged at all.
+        let mut untimed = played(&["e2e4"]);
+        assert!(!untimed.flag_as(Colour::Black));
+        assert!(!untimed.is_over());
+        // And the flagged ending replays from storage to the same game.
+        let stored = game.to_stored().expect("moves and an ending");
+        assert_eq!(Game::from_stored(Some(&stored)), game);
+    }
+
+    #[test]
+    fn a_time_control_token_round_trips() {
+        for token in ["60000+0", "180000+2000", "900000+10000"] {
+            let control = TimeControl::from_token(token).expect("a valid token");
+            assert_eq!(control.to_token(), token);
+        }
+        for bad in ["", "60000", "0+0", "x+0", "60000+x", "60000+0+0"] {
+            assert!(TimeControl::from_token(bad).is_none(), "{bad:?}");
         }
     }
 

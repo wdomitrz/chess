@@ -1,9 +1,13 @@
 # Chess
 
-Two-player chess on one device. A small static progressive web app: the
-board, the rules, the move list and the whole interface live on one screen
-that never scrolls, and the game survives a reload — close the tab
-mid-game and it comes back where you left it.
+Two-player chess on one device, or on two. A small static progressive web
+app: the board, the rules, the move list and the whole interface live on one
+screen that never scrolls, and the game survives a reload — close the tab
+mid-game and it comes back where you left it. Two people with their own
+phones or laptops can also play each other directly, without an account and
+without a server of this app's: press **Link game**, swap one short code
+each way through whatever chat they already share, and the two browsers
+talk to each other.
 
 ## Playing
 
@@ -18,10 +22,33 @@ added to the mover's clock after every move). The clocks start with the
 first move, the side on the move burns down, and a side that runs out of
 time loses. Picking another control starts a new game under it.
 
-Three buttons: **New game**, **Undo** (one ply back, within the current
-game), **Resign**. Every square is a real button, so a keyboard and a screen
-reader can play too; a square is announced as "white e4", the same words
-the move list uses.
+Four buttons: **New game**, **Undo** (one ply back, within the current
+game), **Resign**, and **Link game** for a second device. Every square is a
+real button, so a keyboard and a screen reader can play too; a square is
+announced as "white e4", the same words the move list uses.
+
+## Two devices
+
+**Link game** opens a panel with two choices. The first player taps **Create
+a game code**: a short code appears, with a **Copy code** button, to send to
+the other player by message or email. The second player taps **I have a
+code**, pastes it in, and gets a code of their own to send back. The first
+player pastes that into the same panel and taps **Connect**. The panel then
+says who plays which colour; close it and the board is live on both sides.
+
+The first player is White and the second is Black, and each device only
+lets its own player pick up their own pieces. The Black player's board is
+turned round to face them. Undo takes back your own last move. New game and
+the time control are the White player's to set (the other side's panel shows
+no controls for them); the win, the clocks and a resignation are shared
+instantly by both boards.
+
+The game travels straight between the two browsers over an encrypted
+peer-to-peer connection, so there is no server in the middle and no account
+to make. A public STUN server is asked only for each device's address; if it
+cannot answer, the two devices on the same network still connect. Connection
+codes are ~160 characters, and they are made for one game: closing the page
+ends the connection.
 
 ## Rules coverage
 

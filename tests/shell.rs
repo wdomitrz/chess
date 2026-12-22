@@ -576,6 +576,91 @@ fn the_time_control_and_clocks_are_in_the_shell() {
     );
 }
 
+/// The two-device link is a dialog of its own: every control is a real button
+/// in the shell, its code and paste boxes are text areas, and the panel is a
+/// native <dialog> so the page underneath stays inert and Escape closes it.
+#[test]
+fn the_link_dialog_is_in_the_shell() {
+    let page = shell();
+    for required in [
+        "<button id=\"link-open\" type=\"button\">Link game</button>",
+        "<dialog id=\"link-dialog\"",
+        "id=\"link-status\"",
+        "id=\"link-start\"",
+        "<button id=\"link-create\" type=\"button\">Create a game code</button>",
+        "<button id=\"link-join\" type=\"button\">I have a code</button>",
+        "id=\"link-show\"",
+        "id=\"link-show-label\"",
+        "<textarea id=\"link-code\"",
+        "<button id=\"link-copy\" type=\"button\">Copy code</button>",
+        "id=\"link-paste\"",
+        "id=\"link-paste-label\"",
+        "<textarea id=\"link-entry\"",
+        "<button id=\"link-send\" type=\"button\">Connect</button>",
+        "<button id=\"link-close\" type=\"button\">Close</button>",
+    ] {
+        assert!(page.contains(required), "the shell is missing {required}");
+    }
+    // The code box is read-only: it shows what was received or made, never
+    // something typed into it. The paste box is the one that takes a code.
+    let code_box = page
+        .split_once("<textarea id=\"link-code\"")
+        .expect("the code box")
+        .1
+        .split_once('>')
+        .expect("the tag closes")
+        .0;
+    assert!(
+        code_box.contains("readonly"),
+        "the code box must be read-only"
+    );
+    let entry_box = page
+        .split_once("<textarea id=\"link-entry\"")
+        .expect("the paste box")
+        .1
+        .split_once('>')
+        .expect("the tag closes")
+        .0;
+    assert!(
+        !entry_box.contains("readonly"),
+        "the paste box must take a pasted code"
+    );
+    // The dialog talks about codes, not about the mechanism behind them.
+    let rendered = visible_text(&page).to_lowercase();
+    for word in ["webrtc", "ice ", "sdp", "peer", "stun"] {
+        assert!(
+            !rendered.contains(word),
+            "the dialog names the transport ({word}): what a player gets is a \
+             code, not a protocol"
+        );
+    }
+    // The stylesheet's `[hidden]` guard covers the dialog's blocks too: they
+    // start hidden and are shown by the app.
+    let css = style();
+    assert!(
+        css.contains("[hidden] { display: none !important; }"),
+        "hidden blocks inside the dialog need the display guard"
+    );
+}
+
+/// The code formats are the app's own, and the host tests in `src/link.rs`
+/// are where the format is specified.
+#[test]
+fn the_link_code_belongs_to_this_app() {
+    let page = shell();
+    let rust = std::fs::read_to_string(root().join("src/ui.rs")).expect("src/ui.rs");
+    for required in ["Message", "Transport", "Role::Host", "Role::Guest"] {
+        assert!(
+            rust.contains(required),
+            "src/ui.rs must use {required} to wire the link"
+        );
+    }
+    assert!(
+        page.contains("Link game"),
+        "the controls say what the button does"
+    );
+}
+
 /// No visible text may name the implementation.
 ///
 /// An interface that tells the user it is "written in Rust", "compiled to

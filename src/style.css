@@ -358,6 +358,7 @@ h1 {
   min-height: 44px;
   margin: 0;
   padding: .4rem .5rem;
+  white-space: nowrap;
   color: var(--fg);
   background: var(--surface);
   border: 1px solid var(--line-strong);
@@ -386,6 +387,93 @@ h1 {
   color: var(--danger);
   font-size: .76rem;
 }
+
+/* The one-to-one connection dialog. Native <dialog>, so the page underneath
+   is inert while it is open and Escape closes it without a listener. */
+.link {
+  width: min(100% - 1rem, 30rem);
+  max-height: calc(100dvh - 1rem);
+  margin: auto;
+  padding: .8rem;
+  border: 1px solid var(--line-strong);
+  border-radius: .7rem;
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  font-size: .84rem;
+}
+
+.link::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
+.link-title {
+  margin: 0 0 .35rem;
+  font-size: .95rem;
+  font-weight: 650;
+}
+
+#link-status {
+  margin: 0 0 .5rem;
+  min-height: 1.2em;
+  color: var(--muted);
+  font-size: .78rem;
+}
+
+.link-row {
+  display: flex;
+  gap: .35rem;
+  flex-wrap: wrap;
+}
+
+.link-block {
+  display: flex;
+  flex-direction: column;
+  gap: .3rem;
+  margin: .55rem 0;
+}
+
+.link-label {
+  color: var(--muted);
+  font-size: .72rem;
+  font-weight: 600;
+}
+
+.link textarea {
+  width: 100%;
+  padding: .4rem;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  border-radius: .45rem;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: .72rem;
+  line-height: 1.3;
+  resize: none;
+  word-break: break-all;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.link button {
+  min-height: 44px;
+  margin: 0;
+  padding: .4rem .7rem;
+  color: var(--fg);
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  border-radius: .5rem;
+  font: inherit;
+  font-size: .8rem;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.link button:hover { filter: brightness(1.08); }
+.link button:active { filter: brightness(.92); }
+.link button:disabled { opacity: .42; cursor: default; filter: none; }
+
 
 /* Never remove a focus ring without replacing it with something at least as
    visible. */
@@ -440,7 +528,15 @@ h1 {
   .statusbar #status { flex-basis: 100%; }
   .time-control { flex: 1 1 100%; justify-content: space-between; }
   .history { grid-column: 2; grid-row: 3; }
-  .tools { grid-column: 2; grid-row: 4; gap: .25rem; }
+  /* Four controls do not fit in the narrow column on one line: two rows of
+     two keep every label whole. */
+  .tools {
+    grid-column: 2;
+    grid-row: 4;
+    grid-template-columns: 1fr 1fr;
+    grid-auto-flow: row;
+    gap: .25rem;
+  }
   .tools button {
     padding: .4rem .25rem;
     font-size: .74rem;
