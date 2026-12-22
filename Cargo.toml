@@ -37,7 +37,7 @@ web-sys = { version = "0.3", features = [
   "Node", "Event", "EventTarget", "Navigator", "Storage", "Performance",
   "ServiceWorkerContainer", "ServiceWorkerRegistration", "HtmlCollection",
   "ServiceWorker", "ServiceWorkerState", "RegistrationOptions", "console",
-  "Location", "Url"
+  "Location", "Url", "HtmlSelectElement"
 ] }
 
 [lints.rust]

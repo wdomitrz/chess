@@ -9,16 +9,18 @@
 //! needs no argument list, no callback name and no glue: importing the module
 //! runs the app.
 
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::{Document, Element, HtmlButtonElement, Storage, Window};
+use web_sys::{Document, Element, HtmlButtonElement, HtmlSelectElement, Storage, Window};
 
-use crate::chess::{Colour, Game, Kind, Move, STORAGE_KEY};
+use crate::chess::{
+    format_time, Colour, Game, Kind, Millis, Move, TimeControl, DEFAULT_TIME_CONTROL, STORAGE_KEY,
+    TIME_PRESETS,
+};
 
 /// The number of squares on a side, said once because the board is built from
 /// it twice: the grid template and the cell loop.
@@ -26,7 +28,17 @@ const BOARD_SIDE: usize = 8;
 
 /// The button ids, in the order the shell lists them. Said once; the bind and
 /// the render both walk it.
-const BUTTON_IDS: [&str; 4] = ["new", "undo", "resign", "flip"];
+const BUTTON_IDS: [&str; 3] = ["new", "undo", "resign"];
+
+/// How often the clocks repaint while one runs, in milliseconds. The tick
+/// recomputes from its anchor rather than accumulating, so this is display
+/// smoothing only — and tenths of a second is all the readings show.
+const CLOCK_TICK_MS: i32 = 100;
+
+/// The `localStorage` key the chosen time control is remembered under, so a
+/// control picked before the first move survives a reload the way one picked
+/// by playing a move does.
+const CONTROL_KEY: &str = "chess.control";
 
 /// The scope this app's worker is registered for.
 ///
@@ -36,15 +48,18 @@ const BUTTON_IDS: [&str; 4] = ["new", "undo", "resign", "flip"];
 /// not optional.
 const SCOPE: &str = "./";
 
-// Whether the board is drawn from black's side up. A view preference: it
-// lives for the page's life and is not persisted, because the two players
-// share one device and can ask again with one tap.
-thread_local! {
-    static FLIPPED: Cell<bool> = const { Cell::new(false) };
+/// The monotonic clock reading, in milliseconds. `performance.now()` is the
+/// source: it is monotonic, so a system clock change mid-game cannot move a
+/// chess clock. The value is only ever differenced against an anchor, so its
+/// sub-millisecond precision never reaches the display.
+fn now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|window| window.performance())
+        .map_or_else(js_sys::Date::now, |performance| performance.now())
 }
 
-/// The app's mutable state: one game, plus the square a player is holding a
-/// piece from.
+/// The app's mutable state: one game, the square a player is holding a piece
+/// from, and where the running clock was anchored.
 ///
 /// `Rc<RefCell<_>>` because wasm has no threads and the event handlers below
 /// are plain closures, not `'static` Rust threads. The rule that keeps this
@@ -53,6 +68,12 @@ thread_local! {
 struct App {
     game: Game,
     selected: Option<u8>,
+    /// The running side's reading at the last repaint and when that was. The
+    /// tick derives the display from these two alone, so a dropped or late
+    /// frame neither costs nor gives a player time.
+    anchor: (Millis, f64),
+    /// The pending tick's timeout handle, or `None` when no tick is queued.
+    timer: Option<i32>,
 }
 
 impl App {
@@ -155,14 +176,23 @@ pub fn start() -> Result<(), JsValue> {
     // page that says it could not start.
     let shell = gather(&document)?;
     build_board(&shell.board);
+    build_time_controls(&shell.time_control);
 
+    // A stored game comes back with its own time control; a fresh visit
+    // starts with the control picked last time, or the default. The selector
+    // then shows whichever control the game actually has.
+    let game =
+        load(&window).unwrap_or_else(|| Game::with_time_control(remembered_control(&window)));
     let state: Rc<RefCell<App>> = Rc::new(RefCell::new(App {
-        game: load(&window),
+        game,
         selected: None,
+        anchor: (0, 0.0),
+        timer: None,
     }));
 
     render(&shell, &state);
     bind(&window, &shell, &state);
+    settle(&shell, &state);
     // Owned clones, because the spawned future outlives this function.
     let offline: Window = window.clone();
     spawn_local(announce_offline(offline));
@@ -170,11 +200,18 @@ pub fn start() -> Result<(), JsValue> {
 }
 
 /// The elements the app cannot run without, gathered once by id.
+#[derive(Clone)]
 struct Shell {
     board: Element,
     status: Element,
     moves: Element,
     buttons: Vec<HtmlButtonElement>,
+    clocks: Element,
+    clock_white: Element,
+    clock_black: Element,
+    time_white: Element,
+    time_black: Element,
+    time_control: HtmlSelectElement,
 }
 
 /// Find the elements the shell promises, by id.
@@ -194,7 +231,80 @@ fn gather(document: &Document) -> Result<Shell, JsValue> {
         status,
         moves,
         buttons,
+        clocks: required(document, "clocks")?,
+        clock_white: required(document, "clock-white")?,
+        clock_black: required(document, "clock-black")?,
+        time_white: required(document, "time-white")?,
+        time_black: required(document, "time-black")?,
+        time_control: required(document, "time-control")?
+            .dyn_into::<HtmlSelectElement>()
+            .map_err(|_| JsValue::from_str("#time-control is not a select"))?,
     })
+}
+
+/// Fill the time-control selector from the engine's presets.
+///
+/// The options are built from [`TIME_PRESETS`], so the selector cannot drift
+/// from the controls the engine knows: a preset's label is its visible text
+/// and its index is its value.
+fn build_time_controls(select: &HtmlSelectElement) {
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return;
+    };
+    for (index, preset) in TIME_PRESETS.iter().enumerate() {
+        let Ok(option) = document.create_element("option") else {
+            return;
+        };
+        option.set_text_content(Some(preset.label));
+        let _ = option.set_attribute("value", &index.to_string());
+        if select.append_child(&option).is_err() {
+            return;
+        }
+    }
+}
+
+/// The control a remembered selector choice names: a stored preset index,
+/// or the default when there is none to read. Anything unreadable falls
+/// back to the default rather than refusing to start.
+fn remembered_control(window: &Window) -> Option<TimeControl> {
+    let remembered = window
+        .local_storage()
+        .ok()
+        .flatten()
+        .and_then(|storage| storage.get_item(CONTROL_KEY).ok().flatten())
+        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|index| TIME_PRESETS.get(index))
+        .map(|preset| preset.control);
+    remembered.unwrap_or(DEFAULT_TIME_CONTROL)
+}
+
+/// Remember the chosen control, so a reload before the first move keeps it.
+fn store_control(window: &Window, control: Option<TimeControl>) {
+    let Some(storage) = window.local_storage().ok().flatten() else {
+        return;
+    };
+    if let Some(index) = TIME_PRESETS
+        .iter()
+        .position(|preset| preset.control == control)
+    {
+        if let Err(error) = storage.set_item(CONTROL_KEY, &index.to_string()) {
+            warn("could not save the time control", &error);
+        }
+    }
+}
+
+/// Select the option matching `control`, if one exists. The option is also
+/// disabled while the game is over — there is no game left to change, and a
+/// new game is the way back.
+fn sync_time_control(shell: &Shell, control: Option<TimeControl>) {
+    if let Some(index) = TIME_PRESETS
+        .iter()
+        .position(|preset| preset.control == control)
+    {
+        if let Ok(index) = i32::try_from(index) {
+            shell.time_control.set_selected_index(index);
+        }
+    }
 }
 
 /// An element the app cannot run without.
@@ -240,18 +350,21 @@ fn square_label(square: u8) -> String {
     out
 }
 
-/// Read the persisted game, falling back to a fresh one.
+/// Read the persisted game, if there is one worth resuming.
 ///
 /// A `localStorage` that throws — Safari in private mode, a browser with site
 /// data blocked — is a normal condition, not an error worth failing startup
-/// over. The game's own replay handles everything else.
-fn load(window: &Window) -> Game {
-    window
-        .local_storage()
-        .ok()
-        .flatten()
-        .map(|storage| Game::from_stored(read(&storage).as_deref()))
-        .unwrap_or_default()
+/// over. The game's own replay handles everything else. `None` means there
+/// was nothing stored, or it was unreadable and came back as a fresh game.
+fn load(window: &Window) -> Option<Game> {
+    let storage = window.local_storage().ok().flatten()?;
+    let stored = read(&storage)?;
+    let game = Game::from_stored(Some(&stored));
+    // Unreadable storage replays to a fresh game, which is nothing to
+    // resume: `None` lets the caller start one under the remembered control
+    // rather than pinning an empty board to an untimed game.
+    game.to_stored()?;
+    Some(game)
 }
 
 /// Read one value, treating every failure as "not there".
@@ -286,7 +399,6 @@ fn render(shell: &Shell, state: &Rc<RefCell<App>>) {
     let turn = game.position().turn;
     let selected = app.selected;
     let destinations = app.destinations();
-    let flipped = FLIPPED.with(Cell::get);
     let last = game.last_move();
     let checked = if game.in_check() {
         let king = crate::chess::Piece::new(turn, Kind::King);
@@ -295,8 +407,7 @@ fn render(shell: &Shell, state: &Rc<RefCell<App>>) {
         None
     };
 
-    // The board. The squares are the ones `build_board` made, in order; a
-    // flip is a per-square decision, never a reorder of the children.
+    // The board. The squares are the ones `build_board` made, in order.
     let children = shell.board.children();
     for index in 0..(BOARD_SIDE * BOARD_SIDE) {
         let Some(cell) = children
@@ -305,11 +416,7 @@ fn render(shell: &Shell, state: &Rc<RefCell<App>>) {
         else {
             continue;
         };
-        let square: u8 = if flipped {
-            (63 - index) as u8
-        } else {
-            index as u8
-        };
+        let square = index as u8;
         let piece = game.position().piece_at(square);
 
         // The glyph is one filled chess set for both sides; the class carries
@@ -360,6 +467,48 @@ fn render(shell: &Shell, state: &Rc<RefCell<App>>) {
     // The status line. `role="status"` on the shell announces every change.
     set_text(&shell.status, &game.status_line());
 
+    // The clocks: shown only under a time control, the side on the move
+    // lit, a side that ran out red. `format_time` is the engine's own
+    // formatter, so the page and the tests agree on every reading's shape.
+    if game.time_control().is_some() {
+        let _ = shell.clocks.remove_attribute("hidden");
+        let clock = game.clock();
+        let readings: [(&Element, &Element, Colour, Millis); 2] = [
+            (
+                &shell.clock_white,
+                &shell.time_white,
+                Colour::White,
+                clock[0],
+            ),
+            (
+                &shell.clock_black,
+                &shell.time_black,
+                Colour::Black,
+                clock[1],
+            ),
+        ];
+        let running = game.running();
+        let lost = game.time_forfeit();
+        for (cell, reading, colour, time) in readings {
+            set_text(reading, &format_time(time));
+            let mut classes = String::from("clock");
+            if running == Some(colour) {
+                classes.push_str(" active");
+            }
+            if lost == Some(colour) {
+                classes.push_str(" flagged");
+            }
+            let _ = cell.set_attribute("class", &classes);
+        }
+    } else {
+        let _ = shell.clocks.set_attribute("hidden", "");
+    }
+
+    // The selector stands at the control the game in force has; a finished
+    // game's control cannot be changed — a new game is the way back, and
+    // the selector is re-enabled with it.
+    sync_time_control(shell, game.time_control());
+
     // The move list, oldest first; the panel scrolls to it, not the page.
     // The list is rebuilt from the state: the `<li>` entries are the only
     // children it ever has, and one full move is one entry.
@@ -382,9 +531,9 @@ fn render(shell: &Shell, state: &Rc<RefCell<App>>) {
     // panel keeps it in view without the page itself ever scrolling.
     shell.moves.set_scroll_top(shell.moves.scroll_height());
 
-    // The buttons. Undo has nothing to take back on a fresh game, resign has
-    // nothing to end once the game is over; a new game and a flip are views
-    // and restarts, which stay available either way.
+    // The buttons. Undo has nothing to take back on a fresh game or after a
+    // loss on time, resign has nothing to end once the game is over; a new
+    // game is always available.
     for (position, button) in shell.buttons.iter().enumerate() {
         let id = BUTTON_IDS.get(position).copied().unwrap_or_default();
         let enabled = match id {
@@ -394,6 +543,7 @@ fn render(shell: &Shell, state: &Rc<RefCell<App>>) {
         };
         button.set_disabled(!enabled);
     }
+    shell.time_control.set_disabled(game.is_over());
 }
 
 /// "White" or "black", for a square's spoken name.
@@ -409,89 +559,163 @@ fn set_text(element: &Element, text: &str) {
     element.set_text_content(if text.is_empty() { None } else { Some(text) });
 }
 
-/// Bind the board and the four buttons.
+/// Put the running clock's anchor at its current reading and now.
+///
+/// Called whenever the side on the clock changes — a move, an undo, a new
+/// game — so the elapsed time measured since the anchor is exactly the time
+/// this side has thought since their turn began. No reading is changed
+/// here; the anchor only records where the reading was and when.
+fn reanchor(app: &mut App) {
+    app.anchor = match app.game.running() {
+        Some(player) => (app.game.clock()[player.index()], now_ms()),
+        None => (0, 0.0),
+    };
+}
+
+/// Queue a clock tick, unless one is already queued.
+///
+/// A tick that has run has cleared the handle before deciding whether to
+/// queue the next, so a running clock always has exactly one tick pending
+/// and a stopped clock has none. The closure is `forget`-ed because the
+/// listener it becomes belongs to the window for the page's life — the same
+/// ownership every closure in this file has.
+fn arm_timer(shell: &Shell, state: &Rc<RefCell<App>>) {
+    if state.borrow().timer.is_some() {
+        return;
+    }
+    let app = Rc::clone(state);
+    let drawn = shell.clone();
+    let closure = Closure::<dyn FnMut()>::new(move || tick(&drawn, &app));
+    if let Some(window) = web_sys::window() {
+        if let Ok(handle) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            closure.as_ref().unchecked_ref(),
+            CLOCK_TICK_MS,
+        ) {
+            state.borrow_mut().timer = Some(handle);
+        }
+    }
+    closure.forget();
+}
+
+/// One clock tick: repaint the readings, flag the side that ran out, and
+/// queue the next tick while a clock is still running.
+///
+/// The reading is recomputed from the anchor recorded when this side's turn
+/// began, never accumulated tick by tick: a late or dropped timer changes
+/// how smoothly the clock counts down, never how much time a player had.
+fn tick(shell: &Shell, state: &Rc<RefCell<App>>) {
+    let flagged;
+    {
+        let mut app = state.borrow_mut();
+        app.timer = None;
+        let Some(player) = app.game.running() else {
+            return;
+        };
+        let (anchor_remaining, anchor_at) = app.anchor;
+        #[allow(clippy::cast_possible_truncation)]
+        let elapsed = (now_ms() - anchor_at).max(0.0) as Millis;
+        flagged = app.game.tick(elapsed, anchor_remaining).is_some();
+        if !flagged {
+            app.anchor = (app.game.clock()[player.index()], now_ms());
+        }
+    }
+    render(shell, state);
+    if flagged {
+        if let Some(window) = web_sys::window() {
+            store(&window, &state.borrow().game);
+        }
+    } else if state.borrow().game.running().is_some() {
+        arm_timer(shell, state);
+    }
+}
+
+/// Re-anchor the clock for the side on the move and keep ticks queued while
+/// one runs. Called after any handler that may have changed whose turn it is.
+fn settle(shell: &Shell, state: &Rc<RefCell<App>>) {
+    reanchor(&mut state.borrow_mut());
+    if state.borrow().game.running().is_some() {
+        arm_timer(shell, state);
+    }
+}
+
+/// Bind the board, the three buttons and the time-control selector.
 ///
 /// Handlers mutate the state and then call `render`. That is the whole
 /// application loop; there is no framework, no virtual DOM and no diffing.
-/// The shell was gathered once and proved complete; its handles are cloned
-/// into the closures, which outlive this call.
+/// The shell was gathered once and proved complete; a clone of it travels
+/// into each closure, which outlives this call.
 fn bind(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
     // One listener on the board answers for every square: delegation, rather
     // than 64 closures.
-    let tapped: Rc<RefCell<App>> = Rc::clone(state);
-    let board: Element = shell.board.clone();
-    let listen_board: Element = shell.board.clone();
-    let status: Element = shell.status.clone();
-    let moves: Element = shell.moves.clone();
-    let buttons: Vec<HtmlButtonElement> = shell.buttons.clone();
-    let handler_window: Rc<Window> = Rc::new(window.clone());
-    let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
-        let Some(target) = event.target() else {
-            return;
-        };
-        let Ok(cell) = target.dyn_into::<Element>() else {
-            return;
-        };
-        let Ok(square) = cell
-            .get_attribute("data-square")
-            .unwrap_or_default()
-            .parse::<u8>()
-        else {
-            return;
-        };
-        {
-            let mut app = tapped.borrow_mut();
-            app.tap(square);
-        }
-        let drawn = Shell {
-            board: board.clone(),
-            status: status.clone(),
-            moves: moves.clone(),
-            buttons: buttons.clone(),
-        };
-        render(&drawn, &tapped);
-        store(&handler_window, &tapped.borrow().game);
-    });
-    if let Err(error) =
-        listen_board.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref())
     {
-        warn("could not bind the board", &error);
-        return;
+        let tapped: Rc<RefCell<App>> = Rc::clone(state);
+        let drawn: Shell = shell.clone();
+        let handler_window: Rc<Window> = Rc::new(window.clone());
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let Some(target) = event.target() else {
+                return;
+            };
+            let Ok(cell) = target.dyn_into::<Element>() else {
+                return;
+            };
+            let Ok(square) = cell
+                .get_attribute("data-square")
+                .unwrap_or_default()
+                .parse::<u8>()
+            else {
+                return;
+            };
+            let was_running = tapped.borrow().game.running();
+            {
+                let mut app = tapped.borrow_mut();
+                app.tap(square);
+            }
+            if tapped.borrow().game.running() != was_running {
+                settle(&drawn, &tapped);
+            }
+            render(&drawn, &tapped);
+            store(&handler_window, &tapped.borrow().game);
+        });
+        if let Err(error) = shell
+            .board
+            .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref())
+        {
+            warn("could not bind the board", &error);
+            return;
+        }
+        // `forget` is the correct owner here: the closure must outlive `bind`
+        // or the listener becomes a dangling function pointer.
+        closure.forget();
     }
-    // `forget` is the correct owner here: the closure must outlive `bind` or
-    // the listener becomes a dangling function pointer.
-    closure.forget();
 
-    // The four buttons, each the same shape: mutate, render, store.
+    // The three buttons, each the same shape: mutate, render, store.
     for (position, button) in shell.buttons.iter().enumerate() {
         let id = BUTTON_IDS.get(position).copied().unwrap_or_default();
         let tapped: Rc<RefCell<App>> = Rc::clone(state);
-        let board: Element = shell.board.clone();
-        let status: Element = shell.status.clone();
-        let moves: Element = shell.moves.clone();
-        let buttons: Vec<HtmlButtonElement> = shell.buttons.clone();
+        let drawn: Shell = shell.clone();
         let handler_window: Rc<Window> = Rc::new(window.clone());
         let closure = Closure::<dyn FnMut()>::new(move || {
             {
                 let mut app = tapped.borrow_mut();
                 match id {
                     "new" => {
-                        app.game = Game::new();
+                        let control = TIME_PRESETS
+                            .get(
+                                usize::try_from(drawn.time_control.selected_index())
+                                    .unwrap_or_default(),
+                            )
+                            .and_then(|preset| preset.control);
+                        app.game = Game::with_time_control(control);
                         app.selected = None;
                     }
-                    "undo" => app.game.undo(),
-                    "resign" => app.game.resign(),
-                    _ => {
-                        FLIPPED.with(|flipped| flipped.set(!flipped.get()));
+                    "undo" => {
+                        app.game.undo();
+                        app.selected = None;
                     }
+                    _ => app.game.resign(),
                 }
             }
-            let drawn = Shell {
-                board: board.clone(),
-                status: status.clone(),
-                moves: moves.clone(),
-                buttons: buttons.clone(),
-            };
+            settle(&drawn, &tapped);
             render(&drawn, &tapped);
             store(&handler_window, &tapped.borrow().game);
         });
@@ -500,6 +724,38 @@ fn bind(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
         {
             warn(&format!("could not bind #{id}"), &error);
             continue;
+        }
+        closure.forget();
+    }
+
+    // The time control. A control belongs to the game being set up: while
+    // moves are on the board and the game is still on, the selector is
+    // disabled showing the control in force. Picking another control starts
+    // a fresh untroubled game under it, and the choice is remembered for the
+    // next visit.
+    {
+        let tapped: Rc<RefCell<App>> = Rc::clone(state);
+        let drawn: Shell = shell.clone();
+        let handler_window: Rc<Window> = Rc::new(window.clone());
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
+            let control = TIME_PRESETS
+                .get(usize::try_from(drawn.time_control.selected_index()).unwrap_or_default())
+                .and_then(|preset| preset.control);
+            {
+                let mut app = tapped.borrow_mut();
+                app.game = Game::with_time_control(control);
+                app.selected = None;
+            }
+            settle(&drawn, &tapped);
+            render(&drawn, &tapped);
+            store(&handler_window, &tapped.borrow().game);
+            store_control(&handler_window, control);
+        });
+        if let Err(error) = shell
+            .time_control
+            .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref())
+        {
+            warn("could not bind #time-control", &error);
         }
         closure.forget();
     }

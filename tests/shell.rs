@@ -436,7 +436,13 @@ fn the_page_is_accessible_and_installable() {
         "<button id=\"new\" type=\"button\">",
         "<button id=\"undo\" type=\"button\">",
         "<button id=\"resign\" type=\"button\">",
-        "<button id=\"flip\" type=\"button\">",
+        // The clocks and the time-control selector.
+        "<select id=\"time-control\"",
+        "id=\"clocks\"",
+        "id=\"clock-white\"",
+        "id=\"clock-black\"",
+        "id=\"time-white\"",
+        "id=\"time-black\"",
     ] {
         assert!(page.contains(required), "the shell is missing {required}");
     }
@@ -479,6 +485,94 @@ fn the_page_is_accessible_and_installable() {
     assert!(
         css.contains("aspect-ratio: 1"),
         "the board stays square whatever the screen is shaped like"
+    );
+}
+
+/// The piece glyph is sized from the *board's* own width, so one square is one
+/// eighth of it whatever the screen's shape.
+///
+/// The regression: the glyph was sized in `cqw` against the `.board-wrap`
+/// container, which is the full page width. In portrait the board is the page
+/// width too, so it happened to look right-ish at a small percentage; in
+/// landscape the board is height-limited and narrower than the wrap, and the
+/// glyph shrank to a fraction of the square — the pieces were tiny. The unit
+/// belongs to a container whose width is the board, and `#board` itself is
+/// that container (`container-type: size`), so `cqw` is a fraction of a
+/// square: 12.5cqw is exactly one square.
+#[test]
+fn the_pieces_are_sized_from_the_board_not_the_page() {
+    let css = style();
+    // The board is its own size container.
+    let board_rule = css
+        .split_once("#board {")
+        .expect("a #board rule")
+        .1
+        .split_once('}')
+        .expect("the #board rule closes")
+        .0;
+    assert!(
+        board_rule.contains("container-type: size"),
+        "the board must be its own container, so the glyph unit below is a \
+         fraction of the board, not of the page: {board_rule}"
+    );
+    // And the square's font size is in the board's container width units.
+    let square_rule = css
+        .split_once(".square {")
+        .expect("a .square rule")
+        .1
+        .split_once('}')
+        .expect("the .square rule closes")
+        .0;
+    assert!(
+        square_rule.contains("font-size: 12cqw"),
+        "the piece glyph is 12cqw — just under one square (12.5cqw) — of the \
+         board: {square_rule}"
+    );
+}
+
+/// The time control is the engine's list, the clocks show it, and the flip
+/// control is gone.
+#[test]
+fn the_time_control_and_clocks_are_in_the_shell() {
+    let page = shell();
+    // The selector is an empty <select>: the options are built from the
+    // engine's TIME_PRESETS at startup, so the two can never disagree.
+    let select = page
+        .split_once("<select id=\"time-control\"")
+        .expect("a time-control selector")
+        .1
+        .split_once("</select>")
+        .expect("the selector closes")
+        .0;
+    assert!(
+        !select.contains("<option"),
+        "the selector's options belong to the engine's TIME_PRESETS, not to the \
+         markup: {select}"
+    );
+    assert!(
+        page.contains("id=\"clocks\"") && page.contains("hidden"),
+        "the clocks row starts hidden — an unlimited game has no clocks — and \
+         the app shows it when a time control is in force"
+    );
+    // The flip control was removed deliberately: the board is always White at \
+    // the bottom.
+    assert!(
+        !page.contains("Flip board") && !page.contains("id=\"flip\""),
+        "there is no Flip board control any more"
+    );
+    let rust = std::fs::read_to_string(root().join("src/ui.rs")).expect("src/ui.rs");
+    let code = strip_rust_comments(&rust);
+    assert!(
+        code.contains("TIME_PRESETS"),
+        "the selector must be filled from the engine's TIME_PRESETS"
+    );
+    assert!(
+        code.contains("format_time"),
+        "the clock readings must come from the engine's own format_time"
+    );
+    assert!(
+        !code.contains("FLIPPED"),
+        "the flip's thread-local view flag is gone with the control"
     );
 }
 
@@ -584,7 +678,7 @@ fn no_status_line_is_frozen() {
 ///
 /// The one `aria-label` the shell may carry is on the board itself — a group
 /// of 64 squares has no visible text of its own to name. What may not happen
-/// is an `aria-label` on anything with visible text: the four controls, the
+/// is an `aria-label` on anything with visible text: the three controls, the
 /// status line, the move list.
 #[test]
 fn the_button_has_one_consistent_name() {
@@ -663,7 +757,7 @@ fn the_button_has_one_consistent_name() {
     // Every control names what it does, in plain words. The labels are read
     // out of the shell, not asserted from a second hand-kept list: a control
     // added there is a control this test has to see.
-    for label in ["New game", "Undo", "Resign", "Flip board"] {
+    for label in ["New game", "Undo", "Resign"] {
         let button = format!("\">{label}</button>");
         assert!(
             page.contains(&button),

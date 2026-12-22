@@ -27,17 +27,34 @@ master through the tool's `release`; nothing is ever pushed by hand.
 
 - **Storage is a move list, not a position.** `chess.game` holds
   `v1` plus the moves in UCI (`e2e4`, `e7e8q`) plus an optional
-  `rw`/`rb` resignation marker. Reading it back replays the moves through
-  the rules, so a corrupt, truncated or hand-edited entry can only ever
-  become a fresh game — never a position that could not exist. A game that
-  never started writes nothing at all.
+  `rw`/`rb` resignation marker for an untimed game. Reading it back replays
+  the moves through the rules, so a corrupt, truncated or hand-edited entry
+  can only ever become a fresh game — never a position that could not
+  exist. A game that never started writes nothing at all.
+- **A timed game is stored as `v2`.** `chess.game` then holds the time
+  control (`initial+increment` ms), the two clocks as they stand now, each
+  ply as `uci@before` (the mover's reading when the move was made, so the
+  increment is added back on replay and undo restores the exact reading),
+  and an ending token (`rw`/`rb` resigned, `tw`/`tb` ran out of time). The
+  replay rebuilds the clocks from the plies first and then allows the
+  header's readings only to be no more than the rebuilt ones — a clock never
+  gains time except by the increment — so a forged reading is a fresh game.
+- **Time controls.** `TIME_PRESETS` in `src/chess.rs` is the one list the
+  selector is built from; a label like `3+2` is minutes+seconds and the
+  engine's tests hold it to the control it carries. The tick is anchored
+  (recomputed from the reading and timestamp when a side's turn began,
+  never accumulated), so a late tick changes smoothness and nothing else.
+  The selector's last choice is remembered under `chess.control` (the
+  preset index) so a reload before the first move keeps it; once moves are
+  on the board the selector stands at the control in force and is disabled
+  until a new game.
 - **Promotion is auto-queen on this page.** The engine generates all four
   choices and accepts any of them (`play`, `play_uci`); the UI always
   asks for the queen. Adding a promotion picker later touches only
   `App::play_from`.
-- **The flip is a view, not state.** It is a `thread_local` flag re-applied
-  at every render; it is deliberately not persisted, because the two
-  players share the device and one tap re-asks.
+- **No flip control.** The board is always drawn White at the bottom; the
+  two players share one device and sit on opposite sides, and the flip was
+  a second view to keep in step for no gain.
 - **Board indexing** runs 0 = a8 .. 63 = h1 (FEN placement order). `wide()`
   is the one `u8`→`i8` widening; the colour helpers carry the direction
   (white pawns walk towards smaller indices).
@@ -48,13 +65,16 @@ master through the tool's `release`; nothing is ever pushed by hand.
 
 ## What is tested
 
-- `src/chess.rs` (host, 60 tests): per-piece movement, pins, double check,
+- `src/chess.rs` (host, 75 tests): per-piece movement, pins, double check,
   check evasion, castling through/into attacked squares and every way a
   right dies, en passant (the one-move window, the removal, the horizontal
   pin trap), promotion (all four, both colours), mate/stalemate positions,
   SAN (castling, disambiguation by file and rank, captures, `+`/`#`,
   `=Q`), FEN round trips and its refusals, storage round trips and its
-  refusals, undo (including across castling and en passant).
+  refusals, undo (including across castling and en passant), the time
+  controls (preset labels against their numbers, `format_time`, the anchored
+  tick, increment, flagging on time, undo giving time back, and the `v2`
+  timed-storage round trip and every refusal).
 - `tests/shell.rs` (host, 33 tests): the committed shell's shape — one
   script tag, the loader's exact job, no absolute URLs, no visible
   implementation vocabulary, the one allowed aria-label (the board's),

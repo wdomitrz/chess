@@ -33,14 +33,28 @@
      reader can play the game too. The coordinates live on the squares, in
      their labels, rather than in a second ring of cells the board would have
      to shrink for. -->
+<!-- The clocks, one cell per side, shown only when a time control is in
+     force. The side on the move is lit; a clock that runs out goes red. -->
+<div class="clocks" id="clocks" hidden>
+  <div class="clock" id="clock-white"><span class="clock-name">White</span><span class="clock-time" id="time-white"></span></div>
+  <div class="clock" id="clock-black"><span class="clock-name">Black</span><span class="clock-time" id="time-black"></span></div>
+</div>
+
 <div class="board-wrap">
   <div id="board" role="group" aria-label="Chess board"></div>
 </div>
 
 <!-- The one line the game speaks: whose move it is, check, and how the game
      ended. Filled from the state before the first paint, so it never ships
-     with text the app then contradicts. -->
-<p id="status" role="status" aria-live="polite"></p>
+     with text the app then contradicts. The time control sits beside it so
+     the two read as one bar; picking a control starts a new game with it. -->
+<div class="statusbar">
+  <p id="status" role="status" aria-live="polite"></p>
+  <label class="time-control" for="time-control">
+    <span class="time-label">Time</span>
+    <select id="time-control"></select>
+  </label>
+</div>
 
 <!-- The moves so far, one line per full move. The panel scrolls on its own;
      the page never does. -->
@@ -53,7 +67,6 @@
   <button id="new" type="button">New game</button>
   <button id="undo" type="button">Undo</button>
   <button id="resign" type="button">Resign</button>
-  <button id="flip" type="button">Flip board</button>
 </div>
 
 <p id="error" role="alert" hidden></p>

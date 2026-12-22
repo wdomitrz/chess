@@ -10,11 +10,16 @@ mid-game and it comes back where you left it.
 Tap a piece to pick it up; its legal destinations light up. Tap one to move.
 The move just played is marked, a king in check is ringed in red, and the
 line under the board says whose turn it is — and says so when the game is
-over: checkmate, stalemate, or a resignation.
+over: checkmate, stalemate, time, or a resignation.
 
-Four buttons: **New game**, **Undo** (one ply back, within the current
-game), **Resign**, and **Flip board** for when Black wants the pieces
-facing them. Every square is a real button, so a keyboard and a screen
+Above the board are the two clocks, and beside the status line a **Time**
+selector: Unlimited or a preset from 1+0 to 15+10 (minutes, plus seconds
+added to the mover's clock after every move). The clocks start with the
+first move, the side on the move burns down, and a side that runs out of
+time loses. Picking another control starts a new game under it.
+
+Three buttons: **New game**, **Undo** (one ply back, within the current
+game), **Resign**. Every square is a real button, so a keyboard and a screen
 reader can play too; a square is announced as "white e4", the same words
 the move list uses.
 

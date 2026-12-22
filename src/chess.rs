@@ -9,9 +9,12 @@
 //! castling with every precondition, en passant, promotion (all four pieces;
 //! the page offers the queen), and move legality — a move may not leave the
 //! mover's own king in check, which subsumes pins and every other way a move
-//! can be illegal by self-check. Not enforced, and honest about it: the
-//! fifty-move rule and threefold repetition. The half-move clock is still
-//! tracked, so enforcing the fifty-move rule later needs no migration.
+//! can be illegal by self-check. Time control: each side has an initial time
+//! and may receive a Fischer increment after every move; the clocks start
+//! with the first move, the side to move burns down, and a side that runs out
+//! of time loses on time. Not enforced, and honest about it: the fifty-move
+//! rule and threefold repetition. The half-move clock is still tracked, so
+//! enforcing the fifty-move rule later needs no migration.
 
 /// The `localStorage` key this app writes under.
 ///
@@ -27,6 +30,142 @@ pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq 
 /// The first token of a stored game. A stored string that does not open with
 /// it is not ours, and becomes a fresh game.
 const STORE_VERSION: &str = "v1";
+
+/// The first token of a stored timed game: `v2 <initial>+<increment>
+/// <white_ms> <black_ms>`, then `uci@before_ms` per ply and an optional
+/// `rw`/`rb`/`tw`/`tb` ending. See [`Game::to_stored`] and [`Game::from_stored`].
+const TIMED_VERSION: &str = "v2";
+
+/// A time in milliseconds. The clock's unit throughout: readings are compared
+/// and subtracted in it, and only [`format_time`] turns one into digits.
+pub type Millis = i64;
+
+/// A time control: what each side starts with, and the Fischer increment
+/// added to the mover's clock after each move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeControl {
+    /// Each side's time at the start, in milliseconds.
+    pub initial: Millis,
+    /// Added to the mover's clock after each move, in milliseconds.
+    pub increment: Millis,
+}
+
+/// One choice in the time-control selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimePreset {
+    /// The selector's visible text: `Unlimited`, or minutes plus increment
+    /// seconds like `3+2`.
+    pub label: &'static str,
+    /// `None` is an untimed game: the clocks show a dash and never run.
+    pub control: Option<TimeControl>,
+}
+
+/// The time controls the selector offers, in order. Minutes, then the
+/// increment in seconds: `3+2` is three minutes each with two seconds added
+/// after every move.
+pub const TIME_PRESETS: [TimePreset; 9] = [
+    TimePreset {
+        label: "Unlimited",
+        control: None,
+    },
+    TimePreset {
+        label: "1+0",
+        control: Some(TimeControl {
+            initial: 60_000,
+            increment: 0,
+        }),
+    },
+    TimePreset {
+        label: "3+0",
+        control: Some(TimeControl {
+            initial: 180_000,
+            increment: 0,
+        }),
+    },
+    TimePreset {
+        label: "3+2",
+        control: Some(TimeControl {
+            initial: 180_000,
+            increment: 2_000,
+        }),
+    },
+    TimePreset {
+        label: "5+0",
+        control: Some(TimeControl {
+            initial: 300_000,
+            increment: 0,
+        }),
+    },
+    TimePreset {
+        label: "5+3",
+        control: Some(TimeControl {
+            initial: 300_000,
+            increment: 3_000,
+        }),
+    },
+    TimePreset {
+        label: "10+0",
+        control: Some(TimeControl {
+            initial: 600_000,
+            increment: 0,
+        }),
+    },
+    TimePreset {
+        label: "10+5",
+        control: Some(TimeControl {
+            initial: 600_000,
+            increment: 5_000,
+        }),
+    },
+    TimePreset {
+        label: "15+10",
+        control: Some(TimeControl {
+            initial: 900_000,
+            increment: 10_000,
+        }),
+    },
+];
+
+/// The time control a fresh visit starts with: ten minutes a side, no
+/// increment.
+pub const DEFAULT_TIME_CONTROL: Option<TimeControl> = Some(TimeControl {
+    initial: 600_000,
+    increment: 0,
+});
+
+/// The bounds a stored time control must sit inside, so a hand-edited entry
+/// cannot ask for a clock no phone can show or an increment larger than any
+/// game has use for. The initial time may be up to a day; the increment up to
+/// an hour.
+const MAX_INITIAL: Millis = 24 * 60 * 60 * 1000;
+const MAX_INCREMENT: Millis = 60 * 60 * 1000;
+
+/// The most a stored clock reading may hold: a day plus the largest increment
+/// a hundred-move game could legitimately have added. Anything above is
+/// corrupt, not a long game.
+const MAX_STORED_CLOCK: Millis = MAX_INITIAL + 200 * MAX_INCREMENT;
+
+/// A remaining time as the clocks show it.
+///
+/// `h:mm:ss` from an hour up, `m:ss` from a minute up, and `ss.d` under a
+/// minute: the tenth truncated, never rounded, so a running clock never
+/// shows a time the player has not reached yet, and `00.0` is exactly zero.
+#[must_use]
+pub fn format_time(ms: Millis) -> String {
+    let ms = ms.max(0);
+    let tenths = ms / 100;
+    let seconds = tenths / 10;
+    let decimal = tenths % 10;
+    let minutes = seconds / 60;
+    let secs = seconds % 60;
+    if minutes >= 60 {
+        format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, secs)
+    } else if minutes > 0 {
+        format!("{minutes}:{secs:02}")
+    } else {
+        format!("{secs:02}.{decimal}")
+    }
+}
 
 /// White or Black.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +190,15 @@ impl Colour {
         match self {
             Self::White => "White",
             Self::Black => "Black",
+        }
+    }
+
+    /// The index into the pair of clocks and the stored header: white first.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::White => 0,
+            Self::Black => 1,
         }
     }
 
@@ -262,6 +410,24 @@ struct Undo {
     ep: Option<u8>,
     halfmove: u32,
     fullmove: u32,
+}
+
+/// One played ply: what it takes to undo the move, the pair of clocks as they
+/// stood before it, and the mover's reading right after the move (increment
+/// included), so [`Game::undo`] gives the time back and [`Game::to_stored`]
+/// can record it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ply {
+    undo: Undo,
+    clock_before: [Millis; 2],
+    after: Millis,
+}
+
+impl Ply {
+    /// The colour that made the move.
+    fn mover(&self) -> Colour {
+        self.undo.moved.colour
+    }
 }
 
 /// A move the rules refuse.
@@ -952,21 +1118,29 @@ impl Move {
     }
 }
 
-/// A whole game: the position, its history, and how it ended if it has.
+/// A whole game: the position, its history, how it ended if it has, and the
+/// clocks when it is played under a time control.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Game {
     pos: Position,
-    history: Vec<Undo>,
+    history: Vec<Ply>,
     /// The move list, in algebraic notation, one entry per ply.
     sans: Vec<String>,
     resigned: Option<Colour>,
+    /// The time control in force, or `None` for an untimed game.
+    control: Option<TimeControl>,
+    /// Each side's remaining time in milliseconds, white first. Both zero
+    /// when `control` is `None`.
+    clock: [Millis; 2],
+    /// The side whose clock ran out, if the game ended on time.
+    time_forfeit: Option<Colour>,
 }
 
 /// How a game stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Ongoing,
-    /// Won by mate or by resignation, by this colour.
+    /// Won by mate, by resignation or on time, by this colour.
     Won(Colour),
     /// Stalemate. No draw-by-repetition or fifty-move outcome exists yet;
     /// see the module comment.
@@ -980,15 +1154,68 @@ impl Default for Game {
 }
 
 impl Game {
-    /// A fresh game from the starting position.
+    /// A fresh, untimed game from the starting position.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            pos: Position::initial(),
-            history: Vec::new(),
-            sans: Vec::new(),
-            resigned: None,
+        Self::with_time_control(None)
+    }
+
+    /// A fresh game from the starting position under `control`, or untimed
+    /// when it is `None`. Both clocks start full, and nothing runs until the
+    /// first move: the clock is the first mover's to spend.
+    #[must_use]
+    pub fn with_time_control(control: Option<TimeControl>) -> Self {
+        Self::from_position(Position::initial(), control)
+    }
+
+    /// The time control in force, or `None` for an untimed game.
+    #[must_use]
+    pub fn time_control(&self) -> Option<TimeControl> {
+        self.control
+    }
+
+    /// Each side's remaining time in milliseconds, white first. Zeros for an
+    /// untimed game.
+    #[must_use]
+    pub fn clock(&self) -> [Millis; 2] {
+        self.clock
+    }
+
+    /// Whose clock is running right now, if any: in a timed game whose first
+    /// move has been played and which is not over, that is the side to move.
+    /// Untimed games, the starting position, and finished games have none.
+    #[must_use]
+    pub fn running(&self) -> Option<Colour> {
+        if self.control.is_some() && !self.history.is_empty() && !self.is_over() {
+            Some(self.pos.turn)
+        } else {
+            None
         }
+    }
+
+    /// The side that lost on time, if the game ended that way.
+    #[must_use]
+    pub fn time_forfeit(&self) -> Option<Colour> {
+        self.time_forfeit
+    }
+
+    /// Recompute the running clock from the time elapsed since it was last
+    /// anchored. `elapsed` is milliseconds since that anchor, and
+    /// `anchor_remaining` is what [`Game::clock`] reported for the running
+    /// side at it — the tick recomputes from the anchor rather than
+    /// accumulating, so a delayed timer neither costs nor gains a player
+    /// time. Returns the side that ran out of time, if this call is the one
+    /// that ran it out.
+    pub fn tick(&mut self, elapsed: Millis, anchor_remaining: Millis) -> Option<Colour> {
+        let player = self.running()?;
+        let elapsed = elapsed.max(0);
+        if elapsed >= anchor_remaining {
+            self.clock[player.index()] = 0;
+            self.time_forfeit = Some(player);
+            return Some(player);
+        }
+        self.clock[player.index()] = anchor_remaining - elapsed;
+        None
     }
 
     /// The current position.
@@ -997,10 +1224,14 @@ impl Game {
         &self.pos
     }
 
-    /// How the game stands: mate, stalemate, resignation, or still going.
+    /// How the game stands: mate, stalemate, resignation, time, or still
+    /// going.
     #[must_use]
     pub fn outcome(&self) -> Outcome {
         if let Some(colour) = self.resigned {
+            return Outcome::Won(colour.flip());
+        }
+        if let Some(colour) = self.time_forfeit {
             return Outcome::Won(colour.flip());
         }
         if !self.pos.legal_moves().is_empty() {
@@ -1033,18 +1264,34 @@ impl Game {
 
     /// Play a move if it is legal, and record it in the move list.
     ///
+    /// In a timed game the mover's increment is added to their clock as the
+    /// move lands; the clock then passes to the other side.
+    ///
     /// # Errors
     ///
-    /// [`Illegal`] when the move is not one of the position's legal moves;
-    /// the state is untouched then.
+    /// [`Illegal`] when the move is not one of the position's legal moves, or
+    /// when the game is over; the state is untouched then.
     pub fn play(&mut self, mv: Move) -> Result<(), Illegal> {
+        if self.is_over() {
+            return Err(Illegal);
+        }
         let legal = self.pos.legal_moves();
         if !legal.contains(&mv) {
             return Err(Illegal);
         }
+        let clock_before = self.clock;
         let san = san(&self.pos, &legal, mv);
         let undo = self.pos.make_move_unchecked(mv);
-        self.history.push(undo);
+        let mover = undo.moved.colour;
+        if let Some(control) = self.control {
+            self.clock[mover.index()] = self.clock[mover.index()].saturating_add(control.increment);
+        }
+        let after = self.clock[mover.index()];
+        self.history.push(Ply {
+            undo,
+            clock_before,
+            after,
+        });
         self.sans.push(san);
         Ok(())
     }
@@ -1067,21 +1314,27 @@ impl Game {
     /// The last move, for the highlight on the board.
     #[must_use]
     pub fn last_move(&self) -> Option<Move> {
-        self.history.last().map(|undo| undo.mv)
+        self.history.last().map(|ply| ply.undo.mv)
     }
 
-    /// Whether anything can be undone.
+    /// Whether anything can be undone. A game lost on time is final: the
+    /// time is gone, so there is nothing to give back.
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        !self.history.is_empty() || self.resigned.is_some()
+        self.time_forfeit.is_none() && (!self.history.is_empty() || self.resigned.is_some())
     }
 
     /// Take back one ply — or, when the last thing that happened was a
-    /// resignation, take the resignation back.
+    /// resignation, take the resignation back. The clocks go back to where
+    /// they were before the ply.
     pub fn undo(&mut self) {
-        if let Some(undo) = self.history.pop() {
+        if self.time_forfeit.is_some() {
+            return;
+        }
+        if let Some(ply) = self.history.pop() {
             self.sans.pop();
-            self.pos.unmake_move(undo);
+            self.clock = ply.clock_before;
+            self.pos.unmake_move(ply.undo);
         }
         self.resigned = None;
     }
@@ -1112,7 +1365,13 @@ impl Game {
     pub fn status_line(&self) -> String {
         match self.outcome() {
             Outcome::Won(winner) => {
-                if self.resigned.is_some() {
+                if let Some(loser) = self.time_forfeit {
+                    format!(
+                        "{} ran out of time \u{b7} {} wins",
+                        loser.name(),
+                        winner.name()
+                    )
+                } else if self.resigned.is_some() {
                     format!(
                         "{} resigned \u{b7} {} wins",
                         winner.flip().name(),
@@ -1137,19 +1396,43 @@ impl Game {
     /// What to persist, or `None` while the game has not started.
     ///
     /// `None` at the start keeps a visit that never played from writing
-    /// anything at all.
+    /// anything at all. An untimed game keeps the original `v1` shape — the
+    /// move tokens, plus any resignation — exactly as before time controls
+    /// existed. A timed game is `v2`: the control, the two clocks as they
+    /// stand now, each ply as `uci@before` (the mover's reading when the move
+    /// was made, so the increment is added back on replay and undo restores
+    /// the exact reading), and the ending if there is one.
     #[must_use]
     pub fn to_stored(&self) -> Option<String> {
-        if self.history.is_empty() && self.resigned.is_none() {
+        if self.history.is_empty() && self.resigned.is_none() && self.time_forfeit.is_none() {
             return None;
         }
-        let mut tokens = vec![STORE_VERSION.to_owned()];
-        tokens.extend(self.history.iter().map(|undo| undo.mv.uci()));
+        let Some(control) = self.control else {
+            let mut tokens = vec![STORE_VERSION.to_owned()];
+            tokens.extend(self.history.iter().map(|ply| ply.undo.mv.uci()));
+            if let Some(colour) = self.resigned {
+                tokens.push(ending_token(colour, 'r'));
+            }
+            return Some(tokens.join(" "));
+        };
+        let mut tokens = vec![
+            TIMED_VERSION.to_owned(),
+            format!("{}+{}", control.initial, control.increment),
+            self.clock[0].to_string(),
+            self.clock[1].to_string(),
+        ];
+        for ply in &self.history {
+            tokens.push(format!(
+                "{}@{}",
+                ply.undo.mv.uci(),
+                ply.clock_before[ply.mover().index()]
+            ));
+        }
         if let Some(colour) = self.resigned {
-            tokens.push(match colour {
-                Colour::White => "rw".to_owned(),
-                Colour::Black => "rb".to_owned(),
-            });
+            tokens.push(ending_token(colour, 'r'));
+        }
+        if let Some(colour) = self.time_forfeit {
+            tokens.push(ending_token(colour, 't'));
         }
         Some(tokens.join(" "))
     }
@@ -1158,7 +1441,7 @@ impl Game {
     ///
     /// Every token is replayed against the rules, so a truncated, edited or
     /// corrupt entry can only become a fresh game — never a position that
-    /// could not exist. A move token after a resignation is corrupt the same
+    /// could not exist. A move token after an ending is corrupt the same
     /// way: the replay stops there and starts over. Every game this app
     /// stores started from the initial position, so the replay starts there
     /// too.
@@ -1176,28 +1459,142 @@ impl Game {
             return Self::new();
         };
         let mut tokens = text.split_whitespace();
-        if tokens.next() != Some(STORE_VERSION) {
-            return Self::new();
+        match tokens.next() {
+            Some(STORE_VERSION) => Self::replay_untimed(start, tokens).unwrap_or_else(Self::new),
+            Some(TIMED_VERSION) => Self::replay_timed(start, tokens).unwrap_or_else(Self::new),
+            _ => Self::new(),
         }
-        let mut game = Self {
-            pos: start,
-            history: Vec::new(),
-            sans: Vec::new(),
-            resigned: None,
-        };
+    }
+
+    /// Replay a `v1` (untimed) stored game.
+    fn replay_untimed<'a>(start: Position, tokens: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let mut game = Self::from_position(start, None);
         for token in tokens {
             match token {
                 "rw" => game.resigned = Some(Colour::White),
                 "rb" => game.resigned = Some(Colour::Black),
                 _ => {
                     if game.resigned.is_some() || game.play_uci(token).is_err() {
-                        return Self::new();
+                        return None;
                     }
                 }
             }
         }
-        game
+        Some(game)
     }
+
+    /// Replay a `v2` (timed) stored game.
+    ///
+    /// The clocks are rebuilt from the plies first — each `before` can only
+    /// be no more than the mover's clock already stood at — and then the
+    /// header's current readings are laid over them, allowed only to be no
+    /// more than that: a clock never gains time except by the increment,
+    /// which is added here exactly as [`Game::play`] adds it. Anything off is
+    /// `None`, which the caller turns into a fresh game.
+    fn replay_timed<'a>(
+        start: Position,
+        mut tokens: impl Iterator<Item = &'a str>,
+    ) -> Option<Self> {
+        let (initial, increment) = parse_control(tokens.next()?)?;
+        let mut game = Self::from_position(start, Some(TimeControl { initial, increment }));
+        let white_now = parse_clock(tokens.next()?)?;
+        let black_now = parse_clock(tokens.next()?)?;
+        let mut ended = false;
+        for token in tokens {
+            if ended {
+                return None;
+            }
+            if let Some((tag, side)) = parse_ending(token) {
+                if side != game.pos.turn {
+                    return None;
+                }
+                match tag {
+                    'r' => game.resigned = Some(side),
+                    _ => game.time_forfeit = Some(side),
+                }
+                ended = true;
+                continue;
+            }
+            let (uci, before) = token.split_once('@')?;
+            let before = parse_clock(before)?;
+            let mover = game.pos.turn;
+            if before > game.clock[mover.index()] {
+                return None;
+            }
+            game.clock[mover.index()] = before;
+            game.play_uci(uci).ok()?;
+        }
+        // The header's readings are the clocks as they stand now: each is no
+        // more than the replayed clock, and a side that ran out on time reads
+        // exactly zero.
+        if white_now > game.clock[0] || black_now > game.clock[1] {
+            return None;
+        }
+        game.clock = [white_now, black_now];
+        if let Some(loser) = game.time_forfeit {
+            if game.clock[loser.index()] != 0 {
+                return None;
+            }
+        }
+        Some(game)
+    }
+
+    /// A game over an explicit position, with no history and fresh clocks.
+    fn from_position(pos: Position, control: Option<TimeControl>) -> Self {
+        let clock = control.map_or([0, 0], |c| [c.initial, c.initial]);
+        Self {
+            pos,
+            history: Vec::new(),
+            sans: Vec::new(),
+            resigned: None,
+            control,
+            clock,
+            time_forfeit: None,
+        }
+    }
+}
+
+/// A stored ending token: `r` for a resignation or `t` for a time forfeit,
+/// suffixed with the colour: `rw`, `rb`, `tw`, `tb`.
+fn ending_token(colour: Colour, tag: char) -> String {
+    let side = match colour {
+        Colour::White => 'w',
+        Colour::Black => 'b',
+    };
+    format!("{tag}{side}")
+}
+
+/// The tag and colour of a stored ending token, if the token is one.
+fn parse_ending(token: &str) -> Option<(char, Colour)> {
+    let mut chars = token.chars();
+    let tag = chars.next()?;
+    let side = chars.next()?;
+    if chars.next().is_some() || !matches!(tag, 'r' | 't') {
+        return None;
+    }
+    let colour = match side {
+        'w' => Colour::White,
+        'b' => Colour::Black,
+        _ => return None,
+    };
+    Some((tag, colour))
+}
+
+/// Parse a stored `initial+increment` time control, within the bounds.
+fn parse_control(token: &str) -> Option<(Millis, Millis)> {
+    let (initial, increment) = token.split_once('+')?;
+    let initial = initial.parse::<Millis>().ok()?;
+    let increment = increment.parse::<Millis>().ok()?;
+    if !(1..=MAX_INITIAL).contains(&initial) || !(0..=MAX_INCREMENT).contains(&increment) {
+        return None;
+    }
+    Some((initial, increment))
+}
+
+/// Parse one stored clock reading, within the bounds.
+fn parse_clock(token: &str) -> Option<Millis> {
+    let value = token.parse::<Millis>().ok()?;
+    (0..=MAX_STORED_CLOCK).contains(&value).then_some(value)
 }
 
 /// The algebraic notation for `mv` in `pos`, with `legal` the moves `pos`
@@ -1307,12 +1704,7 @@ mod tests {
 
     /// A game standing at `text`, nothing played yet.
     fn game_at(text: &str) -> Game {
-        Game {
-            pos: fen(text),
-            history: Vec::new(),
-            sans: Vec::new(),
-            resigned: None,
-        }
+        Game::from_position(fen(text), None)
     }
 
     /// A fresh game with `moves` played from the start.
@@ -2081,5 +2473,338 @@ mod tests {
     fn the_move_list_numbers_full_moves() {
         let game = played(&["e2e4", "e7e5", "g1f3"]);
         assert_eq!(game.move_list(), vec!["1. e4 e5", "2. Nf3"]);
+    }
+
+    /// A fresh timed game with one preset, unwrapped.
+    fn timed(preset: &str) -> Game {
+        let preset = TIME_PRESETS
+            .iter()
+            .find(|p| p.label == preset)
+            .unwrap_or_else(|| panic!("no preset {preset}"));
+        Game::with_time_control(preset.control)
+    }
+
+    /// Move the clock to `remaining` for the side on the move, as the tick
+    /// would after that much thinking.
+    fn burn(game: &mut Game, remaining: Millis) {
+        let player = game.running().expect("a clock is running");
+        let before = game.clock()[player.index()];
+        assert!(remaining <= before, "cannot burn back up from {before}");
+        let elapsed = before - remaining;
+        assert_eq!(game.tick(elapsed, before), None);
+    }
+
+    #[test]
+    fn the_time_presets_cover_unlimited_and_the_common_controls() {
+        let labels: Vec<&str> = TIME_PRESETS.iter().map(|p| p.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Unlimited",
+                "1+0",
+                "3+0",
+                "3+2",
+                "5+0",
+                "5+3",
+                "10+0",
+                "10+5",
+                "15+10"
+            ]
+        );
+        // Unlimited is the only untimed choice, and the selector's first.
+        assert!(TIME_PRESETS[0].control.is_none());
+        assert!(TIME_PRESETS[1..].iter().all(|p| p.control.is_some()));
+        // Each label's digits are the control it carries: minutes+seconds.
+        for preset in &TIME_PRESETS {
+            let Some(control) = preset.control else {
+                continue;
+            };
+            let (minutes, seconds) = preset
+                .label
+                .split_once('+')
+                .expect("a label is minutes+increment");
+            assert_eq!(
+                control.initial,
+                minutes.parse::<Millis>().expect("minutes") * 60_000
+            );
+            assert_eq!(
+                control.increment,
+                seconds.parse::<Millis>().expect("increment") * 1_000
+            );
+        }
+        // The default is the 10+0 preset.
+        assert_eq!(
+            DEFAULT_TIME_CONTROL,
+            TIME_PRESETS
+                .iter()
+                .find(|p| p.label == "10+0")
+                .and_then(|p| p.control)
+        );
+    }
+
+    #[test]
+    fn format_time_reads_hms_ms_and_tenths() {
+        assert_eq!(format_time(3_600_000), "1:00:00");
+        assert_eq!(format_time(3_600_000 + 5 * 60_000 + 3_000), "1:05:03");
+        assert_eq!(format_time(600_000), "10:00");
+        assert_eq!(format_time(65_000), "1:05");
+        assert_eq!(format_time(59_000), "00.0".replace("00.0", "59.0"));
+        assert_eq!(format_time(9_999), "09.9");
+        // Truncated, never rounded up, and never negative.
+        assert_eq!(format_time(59_999), "59.9");
+        assert_eq!(format_time(0), "00.0");
+        assert_eq!(format_time(-5), "00.0");
+    }
+
+    #[test]
+    fn an_untimed_game_has_no_clock_and_no_tick() {
+        let mut game = Game::new();
+        assert!(game.time_control().is_none());
+        assert_eq!(game.clock(), [0, 0]);
+        assert_eq!(game.running(), None);
+        // A tick with no running clock does nothing and never flags.
+        assert_eq!(game.tick(10_000, 0), None);
+        play_named(&mut game, "e2", "e4");
+        assert_eq!(game.running(), None);
+        assert_eq!(game.time_forfeit(), None);
+        assert_eq!(game.status_line(), "Black to move");
+    }
+
+    #[test]
+    fn a_timed_game_starts_its_clock_only_with_the_first_move() {
+        let mut game = timed("3+2");
+        assert_eq!(game.clock(), [180_000, 180_000]);
+        assert_eq!(game.running(), None);
+        assert_eq!(
+            game.status_line(),
+            "White to move",
+            "the clock is not running, so the status says nothing about time"
+        );
+        play_named(&mut game, "e2", "e4");
+        assert_eq!(game.running(), Some(Colour::Black));
+        assert_eq!(
+            game.clock(),
+            [182_000, 180_000],
+            "the first mover was paid the increment and the clock passed"
+        );
+        assert_eq!(game.time_forfeit(), None);
+    }
+
+    #[test]
+    fn the_running_clock_burns_down_and_the_mover_gains_the_increment() {
+        let mut game = timed("3+2");
+        play_named(&mut game, "e2", "e4"); // white: 180 + 2 = 182
+        burn(&mut game, 100_000); // black thought 80 s
+        assert_eq!(game.clock(), [182_000, 100_000]);
+        play_named(&mut game, "e7", "e5"); // black: 100 + 2 = 102
+        assert_eq!(game.running(), Some(Colour::White));
+        assert_eq!(game.clock(), [182_000, 102_000]);
+        burn(&mut game, 2_000); // white thought 180 s
+        assert_eq!(game.clock(), [2_000, 102_000]);
+        // Moving with 2 s left is still in time, and the increment lands on
+        // top of what is left: 2 s + 2 s.
+        play_named(&mut game, "d2", "d4");
+        assert_eq!(game.clock(), [4_000, 102_000]);
+        assert_eq!(game.outcome(), Outcome::Ongoing);
+    }
+
+    #[test]
+    fn a_clock_that_runs_out_loses_on_time_and_ends_the_game() {
+        let mut game = timed("1+0");
+        play_named(&mut game, "e2", "e4");
+        let black = game.running().expect("black's clock runs");
+        assert_eq!(black, Colour::Black);
+        // Black runs out: elapsed meets the reading.
+        let flagged = game.tick(60_000, 60_000);
+        assert_eq!(flagged, Some(Colour::Black));
+        assert_eq!(game.time_forfeit(), Some(Colour::Black));
+        assert_eq!(game.outcome(), Outcome::Won(Colour::White));
+        assert!(game.is_over());
+        assert_eq!(
+            game.status_line(),
+            "Black ran out of time \u{b7} White wins"
+        );
+        assert_eq!(game.clock(), [60_000, 0]);
+        // Nothing more to tick, play, undo, or resign.
+        assert_eq!(game.tick(1, 1), None);
+        assert!(!game.can_undo());
+        game.resign();
+        assert_eq!(game.outcome(), Outcome::Won(Colour::White));
+        game.undo();
+        assert_eq!(game.time_forfeit(), Some(Colour::Black));
+        assert!(game.play_uci("e7e5").is_err());
+    }
+
+    #[test]
+    fn the_tick_is_measured_from_the_anchor_not_accumulated() {
+        let mut game = timed("5+0");
+        play_named(&mut game, "e2", "e4");
+        let anchor_remaining = game.clock()[1];
+        // One late tick of 2500 ms and many small ones of 2500 ms total must
+        // leave the same reading.
+        assert_eq!(game.tick(2_500, anchor_remaining), None);
+        assert_eq!(game.clock()[1], 297_500);
+        assert_eq!(game.tick(-50, anchor_remaining), None);
+        assert_eq!(
+            game.clock()[1],
+            anchor_remaining,
+            "a negative elapsed is clamped, not allowed to add time"
+        );
+    }
+
+    #[test]
+    fn undoing_a_move_gives_the_time_back() {
+        let mut game = timed("3+2");
+        play_named(&mut game, "e2", "e4"); // white 180 + 2 = 182
+        burn(&mut game, 100_000); // black spent 80 s
+        play_named(&mut game, "e7", "e5"); // black 100 + 2 = 102, white to move
+        burn(&mut game, 50_000); // white spent 132 s
+        let before_undo = game.clock();
+        assert_eq!(before_undo, [50_000, 102_000]);
+        game.undo(); // take back black's e5
+        assert_eq!(
+            game.clock(),
+            [182_000, 100_000],
+            "white's clock returns to its reading after e4, black's to the \
+             reading before e5 — no increment for a move that was taken back"
+        );
+        assert_eq!(game.running(), Some(Colour::Black));
+        game.undo();
+        assert_eq!(game.clock(), [180_000, 180_000], "a fresh clock again");
+        assert_eq!(game.running(), None);
+    }
+
+    #[test]
+    fn a_resignation_ends_a_timed_game_and_says_so() {
+        let mut game = timed("3+0");
+        play_named(&mut game, "e2", "e4");
+        play_named(&mut game, "e7", "e5");
+        game.resign(); // white gives up
+        assert_eq!(game.outcome(), Outcome::Won(Colour::Black));
+        assert_eq!(game.status_line(), "White resigned \u{b7} Black wins");
+        assert_eq!(game.running(), None);
+        assert!(game.can_undo());
+        // Undo takes the last move back with the resignation, as in an
+        // untimed game: the board stands after e4, and Black's clock runs.
+        game.undo();
+        assert_eq!(game.status_line(), "Black to move");
+        assert_eq!(game.running(), Some(Colour::Black));
+    }
+
+    #[test]
+    fn a_timed_game_round_trips_through_storage() {
+        let mut game = timed("3+2");
+        play_named(&mut game, "e2", "e4");
+        burn(&mut game, 100_000);
+        play_named(&mut game, "e7", "e5");
+        burn(&mut game, 50_000);
+        let stored = game.to_stored().expect("a timed game is stored");
+        assert!(
+            stored.starts_with("v2 180000+2000 50000 102000 e2e4@180000 e7e5@100000"),
+            "the stored form names the control, both clocks and each move's \
+             reading before it: {stored}"
+        );
+        let back = Game::from_stored(Some(&stored));
+        assert_eq!(back, game);
+        assert_eq!(back.clock(), [50_000, 102_000]);
+        assert_eq!(back.running(), Some(Colour::White));
+    }
+
+    #[test]
+    fn a_time_loss_survives_storage_and_replay() {
+        let mut game = timed("1+0");
+        play_named(&mut game, "e2", "e4");
+        assert_eq!(game.tick(60_000, 60_000), Some(Colour::Black));
+        let stored = game.to_stored().expect("stored");
+        assert!(stored.ends_with("tb"), "black ran out of time: {stored}");
+        let back = Game::from_stored(Some(&stored));
+        assert_eq!(back, game);
+        assert_eq!(back.time_forfeit(), Some(Colour::Black));
+        assert_eq!(back.outcome(), Outcome::Won(Colour::White));
+    }
+
+    #[test]
+    fn a_timed_game_that_never_moved_writes_nothing() {
+        let game = timed("5+0");
+        assert!(game.to_stored().is_none());
+    }
+
+    #[test]
+    fn a_timed_game_with_a_resignation_round_trips() {
+        let mut game = timed("5+3");
+        play_named(&mut game, "e2", "e4");
+        game.resign(); // black resigns
+        let stored = game.to_stored().expect("stored");
+        assert!(stored.ends_with("rb"), "{stored}");
+        let back = Game::from_stored(Some(&stored));
+        assert_eq!(back, game);
+        assert_eq!(back.outcome(), Outcome::Won(Colour::White));
+    }
+
+    #[test]
+    fn corrupt_timed_storage_starts_a_fresh_game() {
+        for bad in [
+            // A v2 header without its clocks.
+            Some("v2 180000+2000"),
+            // A control outside the bounds.
+            Some("v2 0+0 0 0"),
+            Some("v2 99999999+0 0 0"),
+            Some("v2 60000+99999999 60000 60000"),
+            // Not a control at all.
+            Some("v2 3min 60000 60000"),
+            // A ply without its reading.
+            Some("v2 180000+2000 182000 180000 e2e4"),
+            // The reading claims more than the clock could hold.
+            Some("v2 180000+2000 182000 180000 e2e4@999999999"),
+            // A ply whose `before` is above the mover's clock: time gained
+            // that the increment did not pay for.
+            Some("v2 180000+2000 182000 180000 e2e4@500000"),
+            // A clock in the header above what the plies could leave.
+            Some("v2 180000+2000 182001 180000 e2e4@180000"),
+            // An illegal move.
+            Some("v2 180000+2000 182000 180000 e2e4@180000 e2e4@180000"),
+            // Tokens after the ending.
+            Some("v2 180000+2000 180000 180000 e2e4@180000 rb e7e5@180000"),
+            // An ending for the wrong side.
+            Some("v2 180000+2000 182000 180000 e2e4@180000 rw"),
+            // A time-forfeit ending for the wrong side: after e2e4 it is
+            // the black side that could have run out, not white.
+            Some("v2 180000+2000 182000 180000 e2e4@180000 tw"),
+            // A time-forfeit token that is the last token but names a colour
+            // whose clock was not zeroed in the header.
+            Some("v2 180000+2000 182000 5000 e2e4@180000 tb"),
+        ] {
+            let game = Game::from_stored(bad);
+            assert_eq!(
+                game.position().to_fen(),
+                START_FEN,
+                "input: {bad:?} did not become a fresh game"
+            );
+            assert!(!game.is_over(), "input: {bad:?}");
+            assert!(
+                game.to_stored().is_none(),
+                "a fresh game writes nothing: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_stored_timed_form_is_replayable_from_another_start() {
+        // The replay helper is what the app uses, from an explicit start; the
+        // timed replay takes the same explicit start.
+        let mut game = Game::from_position(
+            fen("4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1"),
+            Some(TimeControl {
+                initial: 60_000,
+                increment: 1_000,
+            }),
+        );
+        game.play_uci("e2e4").expect("legal");
+        let stored = game.to_stored().expect("stored");
+        let back = Game::replay_from(
+            fen("4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1"),
+            Some(&stored),
+        );
+        assert_eq!(back, game);
     }
 }

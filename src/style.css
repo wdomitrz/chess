@@ -51,6 +51,12 @@
 
 * { box-sizing: border-box; }
 
+/* An element the app hides with the `hidden` attribute must actually be
+   hidden, even where a class gives it a display of its own: a plain class
+   selector outranks the user agent's `[hidden]` rule. The clock row is the
+   `display: grid` case that needs this. */
+[hidden] { display: none !important; }
+
 html { height: 100%; }
 
 /* The page is exactly one screen and never scrolls. The board takes whatever
@@ -76,9 +82,82 @@ body {
   -webkit-touch-callout: none;
 }
 
-header, #status, .history, .tools, #error {
+header, .clocks, .statusbar, .history, .tools, #error {
   width: 100%;
   max-width: var(--page, 30rem);
+}
+
+/* The two clocks, one cell per side, shown only under a time control. The
+   side on the move is lit; a side that runs out goes red. */
+.clocks {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: .35rem;
+}
+
+.clock {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .4rem;
+  padding: .35rem .6rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.clock-name {
+  color: var(--muted);
+  font-size: .7rem;
+  font-weight: 600;
+  letter-spacing: .02em;
+  text-transform: uppercase;
+}
+
+.clock-time {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 1.05rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+/* The clock that is burning. */
+.clock.active { border-color: var(--accent); }
+.clock.active .clock-time { color: var(--accent); }
+
+/* Out of time. */
+.clock.flagged { border-color: var(--danger); }
+.clock.flagged .clock-time { color: var(--danger); }
+
+/* The status line and the time-control selector on one bar. */
+.statusbar {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+}
+
+.time-control {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: .3rem;
+  color: var(--muted);
+  font-size: .72rem;
+  font-weight: 600;
+}
+
+.time-control select {
+  min-height: 44px;
+  margin: 0;
+  padding: .35rem .45rem;
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: .5rem;
+  font: inherit;
+  font-size: .8rem;
+  font-weight: 600;
 }
 
 /* The caption above the board is not worth its pixels: the install names
@@ -111,11 +190,14 @@ h1 {
   font-weight: 600;
 }
 
-/* The table: the panel the board is laid out in, with the height nothing else
-   claimed. */
+/* The table: the panel the board sits in. It hugs the board — in portrait
+   the board is as wide as the page allows and square, so the wrap is
+   exactly that tall, and the move list below takes whatever height is left.
+   In landscape the wrap becomes the full-height column the board is fitted
+   into, and the landscape rule at the bottom of this file gives it a
+   container to size against. */
 .board-wrap {
-  flex: 1;
-  min-height: 0;
+  flex: 0 0 auto;
   width: 100%;
   max-width: var(--page, 30rem);
   display: grid;
@@ -126,11 +208,12 @@ h1 {
   padding: .4rem;
 }
 
-/* The board itself: a square that fits the room left over, whether the screen
-   is tall or wide. `min()` of the width and the height, less the wrap's own
-   padding, so the squares never push the page into a scroll. */
+/* The board itself: a square. In portrait its width is all it needs to know.
+   The board is its own container so the glyph size below is a fraction of a
+   square: the board's width is eight squares, so 12.5cqw is one square
+   whatever the screen's shape. */
 #board {
-  width: min(100%, 100cqh);
+  width: 100%;
   aspect-ratio: 1;
   max-width: 100%;
   max-height: 100%;
@@ -140,12 +223,13 @@ h1 {
   border: 2px solid var(--line-strong);
   border-radius: .35rem;
   overflow: hidden;
+  container-type: size;
 }
 
-.board-wrap { container-type: size; }
-
 /* A square is a button: taps work, keyboards work, screen readers work. The
-   glyph is sized from the square, so the whole set scales with the board. */
+   glyph is sized from the square, so the whole set scales with the board:
+   the system chess glyph's ink is about 0.9 of the font size wide and 0.74
+   tall, so just over 0.9 of a square fills it with a narrow margin. */
 .square {
   margin: 0;
   padding: 0;
@@ -153,7 +237,7 @@ h1 {
   display: grid;
   place-items: center;
   font: inherit;
-  font-size: 3.2cqw;
+  font-size: 12cqw;
   line-height: 1;
   color: var(--square-ink);
   cursor: pointer;
@@ -216,6 +300,8 @@ h1 {
 
 /* The live line: whose move, check, and how it ended. */
 #status {
+  flex: 1;
+  min-width: 0;
   margin: 0;
   padding: 0 .25rem;
   color: var(--fg);
@@ -228,7 +314,7 @@ h1 {
    is, so the panel is flipped to read bottom-up and the scroll starts at the
    game. */
 .history {
-  flex: 0 1 auto;
+  flex: 1 1 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -315,21 +401,52 @@ h1 {
 }
 
 /* A short, wide screen — a phone on its side — where the height is the scarce
-   side: the move list steps aside and the board keeps the whole height. The
-   controls stay a row, because a row of four short buttons is shorter than
-   the list it replaces. */
+   side. The board keeps the whole height in the left column; the clocks, the
+   status and time control, the move list and the controls stack in a narrow
+   column beside it, so none of them eats the board's height. */
 @media (orientation: landscape) and (max-height: 34rem) {
-  .history {
-    position: absolute;
-    right: .5rem;
-    top: 3rem;
-    bottom: 4.6rem;
-    width: 9.5rem;
-    z-index: 2;
-    background: var(--surface-2);
-    box-shadow: 0 6px 24px rgb(0 0 0 / 35%);
+  body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 15rem;
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
+    align-items: stretch;
+    column-gap: .6rem;
   }
-  body { position: relative; }
+  .board-wrap {
+    grid-column: 1;
+    grid-row: 1 / span 4;
+    max-width: none;
+    height: 100%;
+    min-height: 0;
+    /* Here the height is the scarce side, so the board has to fit both
+       ways: the wrap is a size container and the board takes the smaller of
+       its width and height. */
+    container-type: size;
+  }
+  #board { width: min(100%, 100cqh); }
+  .clocks {
+    grid-column: 2;
+    grid-row: 1;
+    grid-template-columns: 1fr;
+    gap: .25rem;
+  }
+  .clock { padding: .2rem .5rem; }
+  .statusbar {
+    grid-column: 2;
+    grid-row: 2;
+    flex-wrap: wrap;
+    row-gap: .25rem;
+  }
+  .statusbar #status { flex-basis: 100%; }
+  .time-control { flex: 1 1 100%; justify-content: space-between; }
+  .history { grid-column: 2; grid-row: 3; }
+  .tools { grid-column: 2; grid-row: 4; gap: .25rem; }
+  .tools button {
+    padding: .4rem .25rem;
+    font-size: .74rem;
+    white-space: nowrap;
+  }
+  #error { grid-column: 1 / -1; grid-row: 5; }
 }
 
 @media (prefers-reduced-motion: reduce) {
