@@ -29,15 +29,15 @@ announced as "white e4", the same words the move list uses.
 
 ## Two devices
 
-**Link game** opens a panel with two choices. The first player taps **Create
-a game code**: a short code appears, with a **Copy code** button, to send to
-the other player by message or email. The second player taps **I have a
-code**, pastes it in, and gets a code of their own to send back. The first
-player pastes that into the same panel and taps **Connect**. The panel then
-says who plays which colour; close it and the board is live on both sides.
+**Link game** opens a panel with two choices: **Play White** and **Play
+Black**. Each player taps one — a short code appears at once, with a **Copy
+code** button, to send to the other player by message or email. Both players
+can do this at the same time: paste the code you were sent into **The code
+they sent you** and tap **Connect**. The panel then says who plays which
+colour; close it and the board is live on both sides.
 
-The first player is White and the second is Black, and each device only
-lets its own player pick up their own pieces. The Black player's board is
+White is the host and Black the guest, and each device only lets its own
+player pick up their own pieces. The Black player's board is
 turned round to face them. Undo takes back your own last move. New game and
 the time control are the White player's to set (the other side's panel shows
 no controls for them); the win, the clocks and a resignation are shared

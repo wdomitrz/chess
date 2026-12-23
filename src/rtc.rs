@@ -7,6 +7,12 @@
 //! browser to gather candidates, hands the SDP to `link::encode`, and turns a
 //! pasted code back into the minimal SDP the far side can open. Compiled only
 //! for wasm32, like `ui`.
+//!
+//! Both players act at once: each makes its own offer and gathers its own
+//! addresses *without* seeing the other's code, and a pasted code is applied
+//! as the answer to that offer. The DTLS role is fixed by seat — the guest
+//! (Black) is the client, the host (White) the server — so neither side has
+//! to wait for the other and neither code depends on the other.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -47,6 +53,8 @@ const CHANNEL: &str = "chess";
 /// hands it.
 pub struct Transport {
     pc: RtcPeerConnection,
+    /// The seat this side plays, which fixes the DTLS role.
+    seat: Seat,
     /// The data channel, once there is one: the host makes it, the guest
     /// receives it in `ondatachannel`. It is shared with the event closures,
     /// which have no `&mut self` to write back through.
@@ -61,52 +69,58 @@ pub struct Transport {
     on_closed: Rc<dyn Fn()>,
 }
 
+/// Which seat this side plays: decides the DTLS role this side takes, and so
+/// the role the far side is told it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seat {
+    /// The host, White: the DTLS server (passive).
+    Host,
+    /// The guest, Black: the DTLS client (active).
+    Guest,
+}
+
 impl Transport {
-    /// A host's peer connection: it creates the data channel itself, so the
-    /// joiner receives one through `ondatachannel`.
-    pub fn host(
+    /// A peer connection for either seat. Both sides make their own offer and
+    /// their own channel: neither code depends on the other, and whichever
+    /// channel opens first carries the game.
+    ///
+    /// Each side listens for the peer's channel in `ondatachannel` too, and
+    /// gives it the same handlers: both peers create one, so both of them
+    /// arrive. Sending goes on this side's own channel.
+    pub fn new(
+        seat: Seat,
         on_message: Rc<dyn Fn(String)>,
         on_open: Rc<dyn Fn()>,
         on_closed: Rc<dyn Fn()>,
     ) -> Result<Self, JsValue> {
         let pc = new_connection()?;
         let log = Rc::new(RefCell::new(Vec::new()));
-        note(&log, "host: created");
+        note(
+            &log,
+            match seat {
+                Seat::Host => "host: created",
+                Seat::Guest => "guest: created",
+            },
+        );
         watch_connection(&pc, &log);
         let channel = pc.create_data_channel(CHANNEL);
         wire_channel(&channel, &on_message, &on_open, &on_closed);
-        Ok(Self {
+        let transport = Self {
             pc,
+            seat,
             channel: Rc::new(RefCell::new(Some(channel))),
             log,
             on_message,
             on_open,
             on_closed,
-        })
+        };
+        transport.watch_incoming();
+        Ok(transport)
     }
 
-    /// A joiner's peer connection: the data channel arrives from the host.
-    pub fn guest(
-        on_message: Rc<dyn Fn(String)>,
-        on_open: Rc<dyn Fn()>,
-        on_closed: Rc<dyn Fn()>,
-    ) -> Result<Self, JsValue> {
-        let pc = new_connection()?;
-        let log = Rc::new(RefCell::new(Vec::new()));
-        note(&log, "guest: created");
-        watch_connection(&pc, &log);
-        Ok(Self {
-            pc,
-            channel: Rc::new(RefCell::new(None)),
-            log,
-            on_message,
-            on_open,
-            on_closed,
-        })
-    }
-
-    /// Start the offer on a host connection, wait for its candidates, and
-    /// return the connection code to hand to the other player.
+    /// Make this side's offer, wait for its candidates, and return the
+    /// connection code to hand to the other player. Needs nothing from the
+    /// other player: both sides do this at once.
     pub async fn offer(&self) -> Result<String, JsValue> {
         let offer = JsFuture::from(self.pc.create_offer()).await?;
         // `createOffer` resolves to a plain `{type, sdp}` dictionary: there
@@ -120,68 +134,20 @@ impl Transport {
         Ok(code)
     }
 
-    /// Take a host's code on a joiner connection and return the answer code to
-    /// send back.
-    pub async fn answer(&self, code: &str) -> Result<String, JsValue> {
-        let endpoints =
-            link::decode(code).ok_or_else(|| JsValue::from_str("not a connection code"))?;
-        let sdp = link::sdp_for(&endpoints, false);
-        // The offer's `setup:actpass` asks the answerer to choose, and the
-        // rebuilt code carries its own side of that: the answer's
-        // `setup:active` below makes this side the DTLS client.
-        let remote = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
-        remote.set_sdp(&sdp);
-        JsFuture::from(self.pc.set_remote_description(&remote)).await?;
-        self.watch_incoming();
-        let answer = JsFuture::from(self.pc.create_answer()).await?;
-        let description: RtcSessionDescriptionInit = answer.unchecked_into();
-        JsFuture::from(self.pc.set_local_description(&description)).await?;
-        let sdp = self.wait_for_candidates().await?;
-        // The offer left the host's host candidates out (see `sdp_for`:
-        // they would have pruned this side's gathering and cost the answer
-        // its public address). Gathering is done now, so hand them over:
-        // the local path is back on the table alongside the STUN one.
-        let hosts = link::host_candidates(&endpoints);
-        self.note(&format!(
-            "offer had {} candidates, {} host to add after",
-            endpoints.candidates.len(),
-            hosts.len()
-        ));
-        self.add_remote_candidates(&hosts).await;
-        let code = link::encode(&sdp)
-            .ok_or_else(|| JsValue::from_str("the answer had no usable address"))?;
-        self.note(&format!("answer code made: {} chars", code.len()));
-        Ok(code)
-    }
-
-    /// Add remote candidates the code carried but the rebuilt SDP withheld.
-    ///
-    /// Best effort: a candidate this browser refuses is not fatal — the
-    /// connection falls back to the candidates the SDP did carry.
-    async fn add_remote_candidates(&self, candidates: &[String]) {
-        for candidate in candidates {
-            let init = web_sys::RtcIceCandidateInit::new(candidate);
-            init.set_sdp_mid(Some("0"));
-            init.set_sdp_m_line_index(Some(0));
-            let promise = self
-                .pc
-                .add_ice_candidate_with_opt_rtc_ice_candidate_init(Some(&init));
-            match JsFuture::from(promise).await {
-                Ok(_) => self.note(&format!("added remote: {}", describe_candidate(candidate))),
-                Err(error) => self.note(&format!(
-                    "add remote failed: {} ({:?})",
-                    describe_candidate(candidate),
-                    error
-                )),
-            }
-        }
-    }
-
-    /// Give the host the joiner's answer code. The channel opens from there.
+    /// Take the other player's code as the answer to this side's own offer.
+    /// The far side's DTLS role is the opposite of this seat's.
     pub async fn accept(&self, code: &str) -> Result<(), JsValue> {
         let endpoints =
             link::decode(code).ok_or_else(|| JsValue::from_str("not a connection code"))?;
-        let sdp = link::sdp_for(&endpoints, true);
+        let remote_role = match self.seat {
+            // I am the host (server); the guest on the other end is the
+            // DTLS client.
+            Seat::Host => link::Setup::Active,
+            // I am the guest (client); the host on the other end is the
+            // server.
+            Seat::Guest => link::Setup::Passive,
+        };
+        let sdp = link::sdp_for(&endpoints, remote_role);
         let remote = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
         remote.set_sdp(&sdp);
         JsFuture::from(self.pc.set_remote_description(&remote)).await?;
@@ -400,17 +366,16 @@ impl Transport {
             .ok_or_else(|| JsValue::from_str("no local description"))
     }
 
-    /// Take the host's data channel when it arrives on a joiner connection.
+    /// The peer creates its own data channel too, so one arrives here: give
+    /// it the same handlers (its messages are the peer's) but keep sending on
+    /// this side's own channel.
     fn watch_incoming(&self) {
-        let channel = Rc::clone(&self.channel);
         let on_message = Rc::clone(&self.on_message);
         let on_open = Rc::clone(&self.on_open);
         let on_closed = Rc::clone(&self.on_closed);
         let handler =
             Closure::<dyn FnMut(RtcDataChannelEvent)>::new(move |event: RtcDataChannelEvent| {
-                let incoming = event.channel();
-                wire_channel(&incoming, &on_message, &on_open, &on_closed);
-                *channel.borrow_mut() = Some(incoming);
+                wire_channel(&event.channel(), &on_message, &on_open, &on_closed);
             });
         self.pc
             .set_ondatachannel(Some(handler.as_ref().unchecked_ref()));

@@ -70,16 +70,18 @@
   <button id="link-open" type="button">Link game</button>
 </div>
 
-<!-- Playing across two devices without a server: the two browsers swap one
-     short code each way, by whatever chat the players already share, and then
-     talk directly. The dialog is the whole of that exchange; the board, the
-     clocks and the controls keep working underneath once it is closed. -->
+<!-- Playing across two devices without a server: each player picks a side,
+     gets a short code of their own, and the two swap codes through whatever
+     chat they already share — in either order, or both at once. Then the
+     browsers talk directly. The dialog is the whole of that exchange; the
+     board, the clocks and the controls keep working underneath once it is
+     closed. -->
 <dialog id="link-dialog" class="link">
   <h2 class="link-title">Play on two devices</h2>
   <p id="link-status" role="status" aria-live="polite"></p>
   <div id="link-start" class="link-row">
-    <button id="link-create" type="button">Create a game code</button>
-    <button id="link-join" type="button">I have a code</button>
+    <button id="link-create" type="button">Play White</button>
+    <button id="link-join" type="button">Play Black</button>
   </div>
   <div id="link-show" class="link-block" hidden>
     <span id="link-show-label" class="link-label"></span>

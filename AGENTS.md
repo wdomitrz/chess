@@ -69,25 +69,25 @@ master through the tool's `release`; nothing is ever pushed by hand.
 - **Board indexing** runs 0 = a8 .. 63 = h1 (FEN placement order). `wide()`
   is the one `u8`→`i8` widening; the colour helpers carry the direction
   (white pawns walk towards smaller indices).
-- **Two devices, no server.** A linked game is one WebRTC data channel
-  between the two browsers. The connection codes are the whole signalling
-  channel: each carries ICE ufrag/pwd, a DTLS SHA-256 fingerprint and the
-  gathered IPv4/mDNS candidates, packed to ~110 bytes and base64url-encoded
-  (~166 characters). `sdp_for` rebuilds the minimal SDP the far side opens
-  from those fields alone; nothing else in an SDP is used by a
-  data-channel-only connection. One STUN server is configured (Google's);
-  a blocked STUN still yields a host-only code that works on a LAN.
-- **The offer withholds host candidates, or the answer loses STUN.** A
-  browser that sees a reachable host address (Chrome's mDNS `.local` name)
-  in the remote offer *prunes ICE gathering*: it keeps the local path and
-  never asks STUN, so the answerer's code came out with a `.local` name and
-  no public address — fine on one machine (`.local` resolves locally),
-  stuck "connecting" between devices. So `sdp_for(.., answering = false)`
-  leaves the host candidates out of the rebuilt offer; the guest gathers
-  its own public address, and then `link::host_candidates` hands the
-  withheld host candidates to `addIceCandidate` after the answer is set.
-  The answer keeps every candidate (the host already gathered its full
-  set). Verified in two network namespaces behind NAT and on loopback.
+- **Two devices, no server — and both codes at once.** A linked game is one
+  WebRTC data channel between the two browsers. Each player picks a side
+  (host = White, guest = Black) and *both* immediately make their own code:
+  each browser creates an offer, gathers its addresses and encodes ICE
+  ufrag/pwd, a DTLS SHA-256 fingerprint and the candidates (~110 bytes,
+  base64url, ~166 characters). Neither code depends on the other and neither
+  player waits: a pasted code is applied as the **answer** to this side's own
+  offer (`rtc::Transport::accept`). Both sides also create a data channel, so
+  both arrive via `ondatachannel`; sending goes on this side's own.
+- **The DTLS role is fixed by seat.** `link::Setup::Active` (guest, DTLS
+  client) and `Setup::Passive` (host, DTLS server) — the two ends disagree,
+  so neither code has to carry a role or negotiate one. `sdp_for(endpoints,
+  setup)` writes that `a=setup:` and every candidate the code carries.
+- **No withheld host candidates any more.** The earlier sequential flow had
+  to leave host candidates out of the offer because a browser seeing one in a
+  remote *offer* pruned its own gathering (lost STUN, `.local`-only code).
+  Here both sides finish gathering before either code is applied, so the
+  pruning cannot happen and the rebuilt answer carries every candidate.
+  Verified in two network namespaces behind NAT and on loopback.
 - **IPv6 candidates are carried too.** Phones are often IPv6-only or
   IPv6-preferred, and dropping IPv6 leaves a device with no reachable
   address at all. The SDP's `c=` line names the family of the first
@@ -95,7 +95,7 @@ master through the tool's `release`; nothing is ever pushed by hand.
 - **Two STUN servers** (Google and Cloudflare) so one being unreachable
   still gets a public address.
 - **The dialog has a Details box.** It shows the connection's own log
-  (candidates, state changes, candidates added later) and ends with the
+  (candidates, state changes) and ends with the
   live states, refreshed every 400 ms while open, with "Copy details" —
   a stuck connection can be reported without a console. `rtc.rs` keeps the
   log (a `RefCell<Vec<String>>` on `Transport`), `ui.rs` displays it.
@@ -133,13 +133,13 @@ master through the tool's `release`; nothing is ever pushed by hand.
   timed-storage round trip and every refusal), undo over a link (only the
   caller's own move), a resignation by either side, a time-out report, and
   the time-control token round trip.
-- `src/link.rs` (host, 16 tests): SDP field extraction and refusals (no
+- `src/link.rs` (host, 17 tests): SDP field extraction and refusals (no
   ufrag/pwd/fingerprint/candidate, IPv6-only, TCP/relay candidates), the
   code round trip and its size bound, wrapped codes, malformed codes and
-  trailing bytes, the rebuilt SDP's fields and its round trip through the
-  parser, every message round trip, malformed messages, and a state message
-  rebuilding the same game.
-- `tests/shell.rs` (host, 37 tests): the committed shell's shape — one
+  trailing bytes, the rebuilt SDP's fields for both DTLS roles and its round
+  trip through the parser, every message round trip, malformed messages, and
+  a state message rebuilding the same game.
+- `tests/shell.rs` (host, 39 tests): the committed shell's shape — one
   script tag, the loader's exact job, no absolute URLs, no visible
   implementation vocabulary, the one allowed aria-label (the board's),
   44px targets, one-screen CSS, the dist/ file list derived from

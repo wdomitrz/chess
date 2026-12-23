@@ -24,7 +24,7 @@ use crate::chess::{
 use std::fmt::Write as _;
 
 use crate::link::{self, Message};
-use crate::rtc::Transport;
+use crate::rtc::{Seat, Transport};
 
 /// The number of squares on a side, said once because the board is built from
 /// it twice: the grid template and the cell loop.
@@ -1050,7 +1050,7 @@ fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
             let status = if tapped.borrow().linked() {
                 "Already connected to the other device. Each player moves their own side."
             } else {
-                "Create a code to invite the other player, or enter the code they sent you."
+                "Pick a side to make your code. Both codes can be sent at the same time."
             };
             link_panel(&drawn, &tapped, status, None, None, None);
             let _ = drawn.link_dialog.show_modal();
@@ -1086,7 +1086,7 @@ fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
         let tapped: Rc<RefCell<App>> = Rc::clone(state);
         let handler_window: Rc<Window> = Rc::new(window.clone());
         let closure = Closure::<dyn FnMut()>::new(move || {
-            start_host(&drawn, &tapped, &handler_window);
+            start_side(&drawn, &tapped, &handler_window, Role::Host);
         });
         if let Err(error) = shell
             .link_create
@@ -1103,7 +1103,7 @@ fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
         let tapped: Rc<RefCell<App>> = Rc::clone(state);
         let handler_window: Rc<Window> = Rc::new(window.clone());
         let closure = Closure::<dyn FnMut()>::new(move || {
-            start_guest(&drawn, &tapped, &handler_window);
+            start_side(&drawn, &tapped, &handler_window, Role::Guest);
         });
         if let Err(error) = shell
             .link_join
@@ -1298,11 +1298,11 @@ fn set_hidden(element: &Element, hidden: bool) {
 }
 
 /// Host: make the offer, wait for its candidates, show the code.
-fn start_host(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
+fn start_side(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window, role: Role) {
     link_panel(
         shell,
         state,
-        "Preparing a code\u{2026}",
+        "Preparing your code\u{2026}",
         None,
         None,
         Some(false),
@@ -1314,7 +1314,12 @@ fn start_host(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
     let state_for_open = Rc::clone(state);
     let window_for_open: Window = window.clone();
     let shell_for_closed = shell.clone();
-    let transport = Transport::host(
+    let seat = match role {
+        Role::Host => Seat::Host,
+        Role::Guest => Seat::Guest,
+    };
+    let transport = Transport::new(
+        seat,
         Rc::new(move |text: String| {
             if let Some(state) = weak.upgrade() {
                 on_message(&shell_for_message, &state, &window_for_message, &text);
@@ -1351,7 +1356,7 @@ fn start_host(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
             previous.close();
         }
         app.link = Link {
-            role: Some(Role::Host),
+            role: Some(role),
             transport: Some(Rc::clone(&transport)),
             connected: false,
         };
@@ -1364,12 +1369,11 @@ fn start_host(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
                 link_panel(
                     &drawn,
                     &tapped,
-                    "Send this code to the other player. Then paste the code they send back.",
+                    "Send your code to the other player, and paste the code they send you.",
                     Some(("Your code", &code)),
-                    Some(("The code they send back", "Connect")),
+                    Some(("The code they sent you", "Connect")),
                     Some(false),
                 );
-                let _ = tapped;
             }
             Err(error) => {
                 warn("could not make a connection code", &error);
@@ -1386,130 +1390,31 @@ fn start_host(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
     });
 }
 
-/// Guest: make the joiner's connection and show the box for the host's code.
-fn start_guest(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
-    let weak = Rc::downgrade(state);
-    let shell_for_message = shell.clone();
-    let window_for_message: Window = window.clone();
-    let shell_for_open = shell.clone();
-    let state_for_open = Rc::clone(state);
-    let window_for_open: Window = window.clone();
-    let shell_for_closed = shell.clone();
-    let transport = Transport::guest(
-        Rc::new(move |text: String| {
-            if let Some(state) = weak.upgrade() {
-                on_message(&shell_for_message, &state, &window_for_message, &text);
-            }
-        }),
-        Rc::new(move || {
-            on_open(&shell_for_open, &state_for_open, &window_for_open);
-        }),
-        Rc::new(move || {
-            set_text(
-                &shell_for_closed.link_status,
-                "The other device disconnected.",
-            );
-        }),
-    );
-    let transport = match transport {
-        Ok(transport) => Rc::new(transport),
-        Err(error) => {
-            warn("could not start the connection", &error);
-            link_panel(
-                shell,
-                state,
-                "This browser could not open a connection.",
-                None,
-                None,
-                Some(true),
-            );
-            return;
-        }
-    };
-    {
-        let mut app = state.borrow_mut();
-        if let Some(previous) = &app.link.transport {
-            previous.close();
-        }
-        app.link = Link {
-            role: Some(Role::Guest),
-            transport: Some(Rc::clone(&transport)),
-            connected: false,
-        };
-    }
-    link_panel(
-        shell,
-        state,
-        "Paste the code you were sent.",
-        None,
-        Some(("The code you were sent", "Connect")),
-        Some(false),
-    );
-}
-
 /// Take the code in the paste box.
 ///
-/// A host pastes the guest's answer code and the connection is complete; a
-/// guest pastes the host's offer code and gets back the answer code to send.
+/// Both seats do the same thing now: apply the other player's code as the
+/// answer to this side's own offer. Neither waits for the other to go first.
 fn accept_code(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window, code: &str) {
     let code = code.to_owned();
-    let (role, transport) = {
-        let app = state.borrow();
-        (app.link.role, app.link.transport.clone())
-    };
+    let transport = state.borrow().link.transport.clone();
     let Some(transport) = transport else {
         return;
     };
-    match role {
-        Some(Role::Host) => {
-            let drawn = shell.clone();
-            let tapped: Rc<RefCell<App>> = Rc::clone(state);
-            let handler_window = window.clone();
-            spawn_local(async move {
-                match transport.accept(&code).await {
-                    Ok(()) => {
-                        set_text(&drawn.link_status, "Connecting\u{2026}");
-                        let _ = (tapped, handler_window);
-                    }
-                    Err(error) => {
-                        warn("could not use that code", &error);
-                        set_text(
-                            &drawn.link_status,
-                            "That is not a code from the other player. Check it and try again.",
-                        );
-                    }
-                }
-            });
+    let drawn = shell.clone();
+    let handler_window = window.clone();
+    spawn_local(async move {
+        match transport.accept(&code).await {
+            Ok(()) => set_text(&drawn.link_status, "Connecting\u{2026}"),
+            Err(error) => {
+                warn("could not use that code", &error);
+                set_text(
+                    &drawn.link_status,
+                    "That is not a code from the other player. Check it and try again.",
+                );
+            }
         }
-        Some(Role::Guest) => {
-            let drawn = shell.clone();
-            let tapped: Rc<RefCell<App>> = Rc::clone(state);
-            let handler_window = window.clone();
-            spawn_local(async move {
-                match transport.answer(&code).await {
-                    Ok(answer) => {
-                        link_panel(
-                            &drawn,
-                            &tapped,
-                            "Send this code back to the other player. The game connects when they use it.",
-                            Some(("Your code", &answer)),
-                            None,
-                            Some(false),
-                        );
-                        let _ = (tapped, handler_window);
-                    }
-                    Err(error) => {
-                        warn("could not use that code", &error);
-                        set_text(
-                            &drawn.link_status,
-                            "That is not a code from the other player. Check it and try again.",
-                        );
-                    }
-                }
-            });
-        }
-        None => {}
-    }
+        let _ = handler_window;
+    });
 }
 
 /// The channel opened: both devices are connected.

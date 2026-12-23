@@ -587,8 +587,8 @@ fn the_link_dialog_is_in_the_shell() {
         "<dialog id=\"link-dialog\"",
         "id=\"link-status\"",
         "id=\"link-start\"",
-        "<button id=\"link-create\" type=\"button\">Create a game code</button>",
-        "<button id=\"link-join\" type=\"button\">I have a code</button>",
+        "<button id=\"link-create\" type=\"button\">Play White</button>",
+        "<button id=\"link-join\" type=\"button\">Play Black</button>",
         "id=\"link-show\"",
         "id=\"link-show-label\"",
         "<textarea id=\"link-code\"",
@@ -656,6 +656,46 @@ fn the_link_dialog_is_in_the_shell() {
     assert!(
         css.contains("[hidden] { display: none !important; }"),
         "hidden blocks inside the dialog need the display guard"
+    );
+}
+
+/// Both players make a code at once: the dialog offers a side, not a step to
+/// wait through, and the browser layer has one code-making path for both
+/// seats (no host-makes-offer / guest-makes-answer chain).
+#[test]
+fn the_link_codes_are_made_in_parallel_and_not_in_turn() {
+    let page = shell();
+    // The starting choice is a side (White or Black), both buttons visible
+    // before either player has done anything: there is no "create, then the
+    // other answers" order in the markup.
+    assert!(page.contains("Play White") && page.contains("Play Black"));
+    let rust = std::fs::read_to_string(root().join("src/ui.rs")).expect("src/ui.rs");
+    let code = strip_rust_comments(&rust);
+    // One start path for both seats, and no second, answer-making path.
+    assert!(
+        code.contains("fn start_side(")
+            && !code.contains("fn start_host(")
+            && !code.contains("fn start_guest("),
+        "the dialog must have one code-making path for both seats"
+    );
+    assert!(
+        code.contains("Transport::new(")
+            && !code.contains("Transport::host(")
+            && !code.contains("Transport::guest("),
+        "both seats build the same transport; neither waits for the other's code"
+    );
+    assert!(
+        !code.contains(".answer("),
+        "there is no answer code to make: a pasted code is applied as the answer"
+    );
+    // The rebuilt remote description is always an answer with the far
+    // seat's DTLS role, never an offer that would impose the order.
+    let rtc = std::fs::read_to_string(root().join("src/rtc.rs")).expect("src/rtc.rs");
+    let rtc = strip_rust_comments(&rtc);
+    assert!(rtc.contains("RtcSdpType::Answer") && !rtc.contains("RtcSdpType::Offer"));
+    assert!(
+        rtc.contains("link::Setup::Active") && rtc.contains("link::Setup::Passive"),
+        "the DTLS role is fixed by seat: guest active, host passive"
     );
 }
 
