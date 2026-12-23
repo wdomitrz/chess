@@ -28,7 +28,11 @@ master through the tool's `release`; nothing is ever pushed by hand.
     src/style.css    the family palette (dark first), the board, the
                      highlights. No <style> block anywhere.
     build.rs         writes dist/ and derives the worker's cache version
-                     from the bytes of everything in it.
+                     from the bytes of everything in it — the shell files it
+                     writes and the two wasm artefacts wasm-bindgen wrote
+                     before it. Without the wasm, a Rust-only change ships
+                     under the same cache name and browsers keep the old
+                     cached app.
 
 ## Decisions worth knowing
 
@@ -84,6 +88,12 @@ master through the tool's `release`; nothing is ever pushed by hand.
   withheld host candidates to `addIceCandidate` after the answer is set.
   The answer keeps every candidate (the host already gathered its full
   set). Verified in two network namespaces behind NAT and on loopback.
+- **IPv6 candidates are carried too.** Phones are often IPv6-only or
+  IPv6-preferred, and dropping IPv6 leaves a device with no reachable
+  address at all. The SDP's `c=` line names the family of the first
+  candidate (`IP6 ::` or `IP4 0.0.0.0`).
+- **Two STUN servers** (Google and Cloudflare) so one being unreachable
+  still gets a public address.
 - **The dialog has a Details box.** It shows the connection's own log
   (candidates, state changes, candidates added later) and ends with the
   live states, refreshed every 400 ms while open, with "Copy details" —

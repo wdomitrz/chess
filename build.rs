@@ -13,7 +13,7 @@
 //! | `icon-192.png`    | this script, rasterized from `assets/icon.svg` |
 //! | `icon-512.png`    | this script, rasterized from `assets/icon.svg` |
 //! | `manifest.webmanifest` | this script, assembled from `MANIFEST` |
-//! | (the eight above) | hashed into the worker's cache version |
+//! | (the eight above, plus the two wasm artefacts when `dist/` has them) | hashed into the worker's cache version |
 //!
 //! The SVG is published as well as rasterized, and that is not optional: the
 //! page links it as the favicon and the worker precaches it, and a URL that
@@ -23,7 +23,10 @@
 //! mysterious caching bug rather than as a missing file.
 //!
 //! **Order matters.** The cache version is derived from the bytes of every
-//! other shell file, including the wasm, so this script must run *after*
+//! other shell file *and* of the wasm artefacts already sitting in `dist/`
+//! (`app.js`, `app_bg.wasm`) — without those, a change confined to Rust
+//! sources would ship under the same cache name and every browser would keep
+//! serving its cached copy of the old app. So this script must run *after*
 //! `wasm-bindgen`. Run it first and it pins a version to whatever the previous
 //! build left behind — a service worker that never invalidates, shipping an app
 //! older than its own cache name. That is why AGENTS.md and the workflow both
@@ -155,7 +158,16 @@ fn main() {
     // would otherwise run stale logic against new assets.
     let template = std::fs::read_to_string(root.join("src/service-worker.js"))
         .unwrap_or_else(|error| panic!("reading src/service-worker.js: {error}"));
-    let version = cache_version(&built, &template);
+    // The two wasm artefacts are hashed as well, when they are already in
+    // `dist/`. This script does not write them — `wasm-bindgen` does, and runs
+    // first — but they are the app: a change that touches only Rust sources
+    // changes the wasm and nothing this script writes, so a version derived
+    // only from the shell files would stay the same and every browser would go
+    // on serving its cached copy of the old app under the unchanged cache name.
+    // A fresh checkout has no `dist/` yet; there is then no wasm to hash and
+    // the build that follows writes a version a rebuild will move.
+    let wasm = wasm_artefacts(&root.join("dist"));
+    let version = cache_version(&built, &template, &wasm);
     let worker = template.replace("__VERSION__", &version);
     assert!(
         !worker.contains("__VERSION__"),
@@ -235,11 +247,33 @@ fn manifest(icons: &[serde_json::Value]) -> String {
     .to_string()
 }
 
+/// The two files `wasm-bindgen` writes into `dist/`, read back for the cache
+/// version. Missing files (a fresh checkout, or a build that ran before the
+/// wasm step) contribute nothing.
+fn wasm_artefacts(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    ["app.js", "app_bg.wasm"]
+        .into_iter()
+        .filter_map(|name| {
+            std::fs::read(dir.join(name))
+                .ok()
+                .map(|bytes| (name.to_owned(), bytes))
+        })
+        .collect()
+}
+
 /// A cache name derived from the bytes of every shell file except the worker,
-/// and from the worker's own source.
-fn cache_version(built: &[(String, Vec<u8>)], worker_template: &str) -> String {
+/// the worker's own source, and the wasm artefacts already in `dist/`.
+fn cache_version(
+    built: &[(String, Vec<u8>)],
+    worker_template: &str,
+    wasm: &[(String, Vec<u8>)],
+) -> String {
     let mut hasher = DefaultHasher::new();
     for (name, bytes) in built {
+        name.hash(&mut hasher);
+        bytes.hash(&mut hasher);
+    }
+    for (name, bytes) in wasm {
         name.hash(&mut hasher);
         bytes.hash(&mut hasher);
     }

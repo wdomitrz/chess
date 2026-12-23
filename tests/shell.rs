@@ -936,6 +936,65 @@ fn the_shell_is_mountable_anywhere() {
     );
 }
 
+/// The worker's cache version must move when the app's own bytes move — the
+/// wasm and its bindings as well as the shell files `build.rs` writes.
+///
+/// It did not once: `cache_version` hashed only the files `build.rs` writes
+/// (ui.html, style.css, icons, manifest), so a change confined to Rust sources
+/// — a new wasm and `app.js` — shipped under the *same* cache name. A browser
+/// holding the previous cache never refetched, kept serving the old app from
+/// it, and the new build was invisible until the cache was cleared by hand.
+/// The build derives the version from the wasm artefacts when they are in
+/// `dist/` (wasm-bindgen runs before `build.rs`); this test holds that.
+#[test]
+fn the_cache_version_covers_the_wasm_and_its_bindings() {
+    let build = std::fs::read_to_string(root().join("build.rs")).expect("build.rs");
+    let code = strip_rust_comments(&build);
+    assert!(
+        code.contains("fn cache_version(")
+            && code.contains("wasm_artefacts(&root.join(\"dist\"))")
+            && code.contains("cache_version(&built, &template, &wasm)"),
+        "build.rs must pass the wasm artefacts into the cache version"
+    );
+    // `cache_version` must actually hash the slice, not take it and ignore it:
+    // the exact loop over the wasm pair slice, not just any `bytes.hash`.
+    let hasher = code
+        .split_once("fn cache_version(")
+        .expect("build.rs derives the cache version")
+        .1;
+    assert!(
+        hasher.contains("for (name, bytes) in wasm {")
+            && !hasher.contains("if false")
+            && hasher.find("for (name, bytes) in wasm {") < hasher.find("worker_template.hash("),
+        "cache_version must hash the wasm artefacts' bytes unconditionally and \
+         before the worker template"
+    );
+    // And `wasm_artefacts` must read both files that `wasm-bindgen` writes —
+    // not an empty list that compiles and leaves the version blind again.
+    let wasm_fn = code
+        .split_once("fn wasm_artefacts(")
+        .expect("build.rs reads the wasm artefacts")
+        .1
+        .split_once("\n}")
+        .expect("the wasm_artefacts fn closes")
+        .0;
+    assert!(
+        wasm_fn.contains("std::fs::read") && wasm_fn.contains("dir.join"),
+        "wasm_artefacts must read the files out of dist/: {wasm_fn}"
+    );
+    assert!(
+        !wasm_fn.contains("filter(|_| false)") && !wasm_fn.contains("Vec::new()"),
+        "wasm_artefacts must not return an empty list: {wasm_fn}"
+    );
+    for name in WASM_BINDGEN_FILES {
+        assert!(
+            wasm_fn.contains(&format!("\"{name}\"")),
+            "wasm_artefacts must hash {name}: a rust-only change ships in it, and a \
+             version that ignores it never invalidates the cache"
+        );
+    }
+}
+
 /// The service worker is a committed template with exactly one placeholder, and
 /// `build.rs` substitutes it. No placeholder would mean the cache never
 /// invalidates; two would mean the substitution is not the only edit.

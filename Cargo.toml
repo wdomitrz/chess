@@ -43,7 +43,8 @@ web-sys = { version = "0.3", features = [
   "RtcDataChannelEvent", "RtcDataChannelState", "RtcSdpType",
   "RtcSessionDescription", "RtcSessionDescriptionInit", "RtcIceGatheringState",
   "RtcPeerConnectionIceEvent", "RtcIceCandidate", "RtcIceCandidateInit",
-  "RtcPeerConnectionState", "RtcIceConnectionState"
+  "RtcPeerConnectionState", "RtcIceConnectionState",
+  "RtcStatsReport"
 ] }
 
 [lints.rust]

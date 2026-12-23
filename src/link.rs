@@ -60,16 +60,21 @@ pub enum CandidateKind {
 
 /// A candidate's address.
 ///
-/// IPv6 addresses are dropped rather than carried: this connection is a single
-/// data-channel m-line, whose `c=` line names one address family, and mixing
-/// families in one line is a parse error on some engines. Every device this
-/// app runs on offers an IPv4 route or none at all.
+/// IPv4 and IPv6 are both carried: phones are frequently IPv6-only (or
+/// IPv6-preferred), and a carrier-grade IPv4 NAT is the case a direct
+/// connection cannot cross, so dropping IPv6 can leave two devices with no
+/// usable address at all. The rebuilt SDP names the family in its `c=` line
+/// — the first candidate's family — and each candidate line repeats its own
+/// address; a mixed line list parses on Chrome, which is the browser this
+/// app's link runs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Address {
     /// A host name — in practice the browser's `.local` mDNS alias.
     Name(String),
     /// An IPv4 address.
     V4([u8; 4]),
+    /// An IPv6 address.
+    V6([u8; 16]),
 }
 
 /// Turn one browser's SDP into a connection code, or `None` when the SDP
@@ -122,15 +127,23 @@ pub fn decode(code: &str) -> Option<Endpoints> {
 /// already gathered its full set and nothing prunes it.
 #[must_use]
 pub fn sdp_for(endpoints: &Endpoints, answering: bool) -> String {
-    let mut out = String::from(
-        "v=0\r\n\
-         o=- 0 2 IN IP4 127.0.0.1\r\n\
-         s=-\r\n\
-         t=0 0\r\n\
-         a=group:BUNDLE 0\r\n\
-         m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
-         c=IN IP4 0.0.0.0\r\n",
-    );
+    // The `c=` line names the address family the m-line carries. It takes
+    // the first candidate's family (IPv6 when the first one is IPv6); a
+    // `c=IN IP4 0.0.0.0` line with an IPv6 candidate parses on Chrome but is
+    // wrong by the letter, so the line follows what is there.
+    let connection = endpoints
+        .candidates
+        .iter()
+        .map(|candidate| match &candidate.address {
+            Address::V6(_) => "IP6 ::",
+            Address::V4(_) | Address::Name(_) => "IP4 0.0.0.0",
+        })
+        .next()
+        .unwrap_or("IP4 0.0.0.0");
+    let mut out = String::from("v=0\r\no=- 0 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n");
+    out.push_str("a=group:BUNDLE 0\r\n");
+    out.push_str("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n");
+    let _ = write!(out, "c=IN {connection}\r\n");
     let _ = write!(out, "a=ice-ufrag:{}\r\n", endpoints.ufrag);
     let _ = write!(out, "a=ice-pwd:{}\r\n", endpoints.pwd);
     let _ = write!(
@@ -171,6 +184,7 @@ pub fn sdp_for(endpoints: &Endpoints, answering: bool) -> String {
             Address::V4(octets) => {
                 format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
             }
+            Address::V6(segments) => format_v6(segments),
         };
         let _ = write!(
             out,
@@ -205,6 +219,7 @@ pub fn host_candidates(endpoints: &Endpoints) -> Vec<String> {
                 Address::V4(octets) => {
                     format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
                 }
+                Address::V6(segments) => format_v6(segments),
             };
             format!(
                 "candidate:{} 1 udp 2122260223 {address} {} typ host",
@@ -282,6 +297,9 @@ fn parse_address(text: &str) -> Option<Address> {
     if let Ok(v4) = text.parse::<std::net::Ipv4Addr>() {
         return Some(Address::V4(v4.octets()));
     }
+    if let Ok(v6) = text.parse::<std::net::Ipv6Addr>() {
+        return Some(Address::V6(v6.octets()));
+    }
     if text.ends_with(".local") && text.len() > ".local".len() {
         let name = text.rsplit_once('.').map_or("", |(rest, _)| rest);
         if !name.is_empty()
@@ -293,6 +311,46 @@ fn parse_address(text: &str) -> Option<Address> {
         }
     }
     None
+}
+
+/// An IPv6 address in the usual compressed form, as RFC 5952 writes it
+/// (lower-case hex, the longest run of zero groups collapsed to `::`).
+fn format_v6(bytes: &[u8; 16]) -> String {
+    let mut groups = [0u16; 8];
+    for (index, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        groups[index] = u16::from_be_bytes(*pair);
+    }
+    // The longest run of two or more zero groups, first one wins a tie.
+    let (mut best_start, mut best_len) = (0usize, 0usize);
+    let mut start: Option<usize> = None;
+    for (index, group) in groups.iter().copied().chain(std::iter::once(1)).enumerate() {
+        if group == 0 {
+            start.get_or_insert(index);
+        } else if let Some(begin) = start.take() {
+            if index - begin > best_len {
+                best_start = begin;
+                best_len = index - begin;
+            }
+        }
+    }
+    if best_len < 2 {
+        return groups
+            .iter()
+            .map(|group| format!("{group:x}"))
+            .collect::<Vec<_>>()
+            .join(":");
+    }
+    let head = groups[..best_start]
+        .iter()
+        .map(|group| format!("{group:x}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let tail = groups[best_start + best_len..]
+        .iter()
+        .map(|group| format!("{group:x}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    format!("{head}::{tail}")
 }
 
 /// `AB:CD:...` — 32 bytes of hex with colons, as an SDP fingerprint is written.
@@ -370,6 +428,11 @@ fn pack(endpoints: &Endpoints) -> Vec<u8> {
                 out.extend_from_slice(&candidate.port.to_be_bytes());
                 out.extend_from_slice(octets);
             }
+            Address::V6(segments) => {
+                out.push(2);
+                out.extend_from_slice(&candidate.port.to_be_bytes());
+                out.extend_from_slice(segments);
+            }
         }
     }
     out
@@ -415,6 +478,12 @@ fn unpack(bytes: &[u8]) -> Option<Endpoints> {
             1 => {
                 let octets = reader.take(4)?;
                 Address::V4([octets[0], octets[1], octets[2], octets[3]])
+            }
+            2 => {
+                let bytes = reader.take(16)?;
+                let mut segments = [0u8; 16];
+                segments.copy_from_slice(bytes);
+                Address::V6(segments)
             }
             _ => return None,
         };
@@ -831,16 +900,80 @@ mod tests {
                 "an SDP without {missing} must not become a code"
             );
         }
-        // An IPv6 candidate alone is not carried, so no code either.
-        let v6 = full.replace(
-            "a=candidate:898519218 1 udp 2113937151 c3e2b85c-a331-4d73-9393-f332da6ccc69.local 51881 typ host",
-            "a=candidate:898519218 1 udp 2113937151 2001:db8::1 51881 typ host",
-        )
-        .replace(
-            "a=candidate:2682174028 1 udp 1677729535 140.228.37.205 46223 typ srflx",
-            "a=candidate:2682174028 1 udp 1677729535 2001:db8::2 46223 typ srflx",
+        // An IPv6 address is carried like an IPv4 one: phones are often
+        // IPv6-only, and a dropped IPv6 candidate can leave no reachable path.
+        let v6 = full
+            .replace(
+                "a=candidate:898519218 1 udp 2113937151 c3e2b85c-a331-4d73-9393-f332da6ccc69.local 51881 typ host",
+                "a=candidate:898519218 1 udp 2113937151 2001:db8::1 51881 typ host",
+            )
+            .replace(
+                "a=candidate:2682174028 1 udp 1677729535 140.228.37.205 46223 typ srflx",
+                "a=candidate:2682174028 1 udp 1677729535 2001:db8::2 46223 typ srflx",
+            );
+        let parsed = decode(&encode(&v6).expect("an IPv6 SDP makes a code"));
+        assert_eq!(
+            parsed.expect("the code decodes").candidates,
+            vec![
+                Candidate {
+                    kind: CandidateKind::Host,
+                    port: 51881,
+                    address: Address::V6([
+                        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+                    ]),
+                },
+                Candidate {
+                    kind: CandidateKind::Srflx,
+                    port: 46223,
+                    address: Address::V6([
+                        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
+                    ]),
+                },
+            ]
         );
-        assert!(encode(&v6).is_none());
+    }
+
+    #[test]
+    fn ipv6_addresses_format_and_round_trip() {
+        // RFC 5952 compression: longest zero run, lower-case hex.
+        assert_eq!(
+            format_v6(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            format_v6(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            "::1"
+        );
+        assert_eq!(
+            format_v6(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            "fe80::"
+        );
+        assert_eq!(
+            format_v6(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]),
+            "2001:db8:0:1::1"
+        );
+        // An IPv6 candidate becomes a candidate line with its own address.
+        let line = "candidate:1 1 udp 2113937151 2001:db8::1 51881 typ host";
+        let cands = [line.to_owned()];
+        let endpoints = Endpoints {
+            ufrag: "abcd".to_owned(),
+            pwd: "0123456789abcdef0123456789".to_owned(),
+            fingerprint: [0; 32],
+            candidates: vec![Candidate {
+                kind: CandidateKind::Host,
+                port: 51881,
+                address: Address::V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            }],
+        };
+        let answer = sdp_for(&endpoints, true);
+        assert!(answer.contains("c=IN IP6 ::\r\n"), "{answer}");
+        assert!(
+            answer.contains(" 2001:db8::1 51881 typ host\r\n"),
+            "{answer}"
+        );
+        let parsed = parse_sdp(&answer).expect("parses back");
+        assert_eq!(parsed.candidates, endpoints.candidates);
+        let _ = cands;
     }
 
     #[test]

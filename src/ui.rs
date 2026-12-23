@@ -1003,7 +1003,9 @@ fn start_log_refresh(shell: &Shell, state: &Rc<RefCell<App>>) {
     let tapped = Rc::clone(state);
     let callback = Closure::<dyn FnMut()>::new(move || {
         if drawn.link_dialog.open() {
+            refresh_stats(&tapped);
             refresh_log(&drawn, &tapped);
+            report_failure(&drawn, &tapped);
         }
     });
     if let Some(window) = web_sys::window() {
@@ -1013,6 +1015,30 @@ fn start_log_refresh(shell: &Shell, state: &Rc<RefCell<App>>) {
         );
     }
     callback.forget();
+}
+
+/// Replace "Connecting…" with a plain failure sentence once the connection
+/// has failed, so nobody waits on a dead attempt: the Details box below
+/// carries the evidence.
+fn report_failure(shell: &Shell, state: &Rc<RefCell<App>>) {
+    let (role, transport) = {
+        let app = state.borrow();
+        (app.link.role, app.link.transport.clone())
+    };
+    if role.is_none() || state.borrow().linked() {
+        return;
+    }
+    let Some(transport) = transport else {
+        return;
+    };
+    let failed = matches!(transport.connection_state(), "failed" | "disconnected");
+    let status = shell.link_status.text_content().unwrap_or_default();
+    if failed && status.starts_with("Connecting") {
+        set_text(
+            &shell.link_status,
+            "Could not reach the other device. Both players can retry with a new code, and Details below says what happened.",
+        );
+    }
 }
 
 fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
@@ -1185,13 +1211,40 @@ fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
 /// Nothing is recorded for a page that never tried to link, so the box stays
 /// empty and the step shows nothing to read.
 fn refresh_log(shell: &Shell, state: &Rc<RefCell<App>>) {
-    let text = state
+    let mut text = state
         .borrow()
         .link
         .transport
         .as_ref()
         .map_or_else(String::new, |transport| transport.details());
+    let pairs = PAIRS.with(|pairs| pairs.borrow().clone());
+    if !pairs.is_empty() {
+        text.push_str("\npairs:\n");
+        text.push_str(&pairs);
+    }
     shell.link_log.set_value(&text);
+}
+
+thread_local! {
+    /// The latest ICE candidate-pair summary. Kept outside `App` because it
+    /// is fetched asynchronously and read by the synchronous repaint.
+    static PAIRS: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Refresh the ICE candidate-pair summary in the background while the dialog
+/// is open. A failed link is diagnosed from these lines: whether a pair was
+/// ever tried, and whether any answer came back.
+fn refresh_stats(state: &Rc<RefCell<App>>) {
+    let transport = state.borrow().link.transport.clone();
+    let Some(transport) = transport else {
+        return;
+    };
+    spawn_local(async move {
+        let summary = transport.stats_summary().await;
+        if !summary.is_empty() {
+            PAIRS.with(|pairs| *pairs.borrow_mut() = summary);
+        }
+    });
 }
 
 /// Write the dialog's current step: its status line, the code block if this
