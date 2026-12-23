@@ -45,6 +45,11 @@ pub struct Transport {
     /// receives it in `ondatachannel`. It is shared with the event closures,
     /// which have no `&mut self` to write back through.
     channel: Rc<RefCell<Option<RtcDataChannel>>>,
+    /// A short running log of what this connection has done — candidates
+    /// gathered, state changes, failures — shown to the player as "Details"
+    /// so a connection that will not come up can be reported without a
+    /// browser console.
+    log: Rc<RefCell<Vec<String>>>,
     on_message: Rc<dyn Fn(String)>,
     on_open: Rc<dyn Fn()>,
     on_closed: Rc<dyn Fn()>,
@@ -59,11 +64,15 @@ impl Transport {
         on_closed: Rc<dyn Fn()>,
     ) -> Result<Self, JsValue> {
         let pc = new_connection()?;
+        let log = Rc::new(RefCell::new(Vec::new()));
+        note(&log, "host: created");
+        watch_connection(&pc, &log);
         let channel = pc.create_data_channel(CHANNEL);
         wire_channel(&channel, &on_message, &on_open, &on_closed);
         Ok(Self {
             pc,
             channel: Rc::new(RefCell::new(Some(channel))),
+            log,
             on_message,
             on_open,
             on_closed,
@@ -77,9 +86,13 @@ impl Transport {
         on_closed: Rc<dyn Fn()>,
     ) -> Result<Self, JsValue> {
         let pc = new_connection()?;
+        let log = Rc::new(RefCell::new(Vec::new()));
+        note(&log, "guest: created");
+        watch_connection(&pc, &log);
         Ok(Self {
             pc,
             channel: Rc::new(RefCell::new(None)),
+            log,
             on_message,
             on_open,
             on_closed,
@@ -95,7 +108,10 @@ impl Transport {
         let description: RtcSessionDescriptionInit = offer.unchecked_into();
         JsFuture::from(self.pc.set_local_description(&description)).await?;
         let sdp = self.wait_for_candidates().await?;
-        link::encode(&sdp).ok_or_else(|| JsValue::from_str("the offer had no usable address"))
+        let code = link::encode(&sdp)
+            .ok_or_else(|| JsValue::from_str("the offer had no usable address"))?;
+        self.note(&format!("offer code made: {} chars", code.len()));
+        Ok(code)
     }
 
     /// Take a host's code on a joiner connection and return the answer code to
@@ -115,7 +131,37 @@ impl Transport {
         let description: RtcSessionDescriptionInit = answer.unchecked_into();
         JsFuture::from(self.pc.set_local_description(&description)).await?;
         let sdp = self.wait_for_candidates().await?;
-        link::encode(&sdp).ok_or_else(|| JsValue::from_str("the answer had no usable address"))
+        // The offer left the host's host candidates out (see `sdp_for`:
+        // they would have pruned this side's gathering and cost the answer
+        // its public address). Gathering is done now, so hand them over:
+        // the local path is back on the table alongside the STUN one.
+        let hosts = link::host_candidates(&endpoints);
+        self.note(&format!(
+            "offer had {} candidates, {} host to add after",
+            endpoints.candidates.len(),
+            hosts.len()
+        ));
+        self.add_remote_candidates(&hosts).await;
+        let code = link::encode(&sdp)
+            .ok_or_else(|| JsValue::from_str("the answer had no usable address"))?;
+        self.note(&format!("answer code made: {} chars", code.len()));
+        Ok(code)
+    }
+
+    /// Add remote candidates the code carried but the rebuilt SDP withheld.
+    ///
+    /// Best effort: a candidate this browser refuses is not fatal — the
+    /// connection falls back to the candidates the SDP did carry.
+    async fn add_remote_candidates(&self, candidates: &[String]) {
+        for candidate in candidates {
+            let init = web_sys::RtcIceCandidateInit::new(candidate);
+            init.set_sdp_mid(Some("0"));
+            init.set_sdp_m_line_index(Some(0));
+            let promise = self
+                .pc
+                .add_ice_candidate_with_opt_rtc_ice_candidate_init(Some(&init));
+            let _ = JsFuture::from(promise).await;
+        }
     }
 
     /// Give the host the joiner's answer code. The channel opens from there.
@@ -126,7 +172,36 @@ impl Transport {
         let remote = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
         remote.set_sdp(&sdp);
         JsFuture::from(self.pc.set_remote_description(&remote)).await?;
+        self.note(&format!(
+            "accepted answer: {} candidates",
+            endpoints.candidates.len()
+        ));
         Ok(())
+    }
+
+    /// What this connection has done so far, one line each, for the dialog's
+    /// "Details" box. The player can copy it to report a connection that
+    /// will not come up.
+    #[must_use]
+    pub fn details(&self) -> String {
+        let log = self.log.borrow();
+        let mut out = String::new();
+        for line in log.iter() {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "now: conn={:?} ice={:?} gather={:?}",
+            self.pc.connection_state(),
+            self.pc.ice_connection_state(),
+            self.pc.ice_gathering_state()
+        ));
+        out
+    }
+
+    /// Append one line to the connection log.
+    fn note(&self, line: &str) {
+        note(&self.log, line);
     }
 
     /// Send one message if the channel is open; `false` when there is nothing
@@ -266,4 +341,66 @@ fn new_connection() -> Result<RtcPeerConnection, JsValue> {
     servers.push(&server);
     configuration.set_ice_servers(&servers);
     RtcPeerConnection::new_with_configuration(&configuration)
+}
+
+/// Append one line to a connection log (capped so a long session cannot
+/// grow it without bound).
+fn note(log: &Rc<RefCell<Vec<String>>>, line: &str) {
+    let mut log = log.borrow_mut();
+    if log.len() < 200 {
+        log.push(line.to_owned());
+    }
+}
+
+/// Log the peer connection's gathering and connection state changes, and
+/// each candidate it gathers.
+fn watch_connection(pc: &RtcPeerConnection, log: &Rc<RefCell<Vec<String>>>) {
+    let sink = Rc::clone(log);
+    let watched = pc.clone();
+    let gather = Closure::<dyn FnMut()>::new(move || {
+        note(
+            &sink,
+            &format!("gather: {:?}", watched.ice_gathering_state()),
+        );
+    });
+    pc.set_onicegatheringstatechange(Some(gather.as_ref().unchecked_ref()));
+    gather.forget();
+
+    let sink = Rc::clone(log);
+    let watched = pc.clone();
+    let ice = Closure::<dyn FnMut()>::new(move || {
+        note(&sink, &format!("ice: {:?}", watched.ice_connection_state()));
+    });
+    pc.set_oniceconnectionstatechange(Some(ice.as_ref().unchecked_ref()));
+    ice.forget();
+
+    let sink = Rc::clone(log);
+    let watched = pc.clone();
+    let conn = Closure::<dyn FnMut()>::new(move || {
+        note(&sink, &format!("conn: {:?}", watched.connection_state()));
+    });
+    pc.set_onconnectionstatechange(Some(conn.as_ref().unchecked_ref()));
+    conn.forget();
+
+    let sink = Rc::clone(log);
+    let candidate = Closure::<dyn FnMut(RtcPeerConnectionIceEvent)>::new(
+        move |event: RtcPeerConnectionIceEvent| {
+            let line = match event.candidate() {
+                Some(candidate) => {
+                    let text = candidate.candidate();
+                    let short = text
+                        .split_whitespace()
+                        .skip(4)
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("candidate: {short}")
+                }
+                None => "candidates done".to_owned(),
+            };
+            note(&sink, &line);
+        },
+    );
+    pc.set_onicecandidate(Some(candidate.as_ref().unchecked_ref()));
+    candidate.forget();
 }

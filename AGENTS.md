@@ -73,6 +73,22 @@ master through the tool's `release`; nothing is ever pushed by hand.
   from those fields alone; nothing else in an SDP is used by a
   data-channel-only connection. One STUN server is configured (Google's);
   a blocked STUN still yields a host-only code that works on a LAN.
+- **The offer withholds host candidates, or the answer loses STUN.** A
+  browser that sees a reachable host address (Chrome's mDNS `.local` name)
+  in the remote offer *prunes ICE gathering*: it keeps the local path and
+  never asks STUN, so the answerer's code came out with a `.local` name and
+  no public address — fine on one machine (`.local` resolves locally),
+  stuck "connecting" between devices. So `sdp_for(.., answering = false)`
+  leaves the host candidates out of the rebuilt offer; the guest gathers
+  its own public address, and then `link::host_candidates` hands the
+  withheld host candidates to `addIceCandidate` after the answer is set.
+  The answer keeps every candidate (the host already gathered its full
+  set). Verified in two network namespaces behind NAT and on loopback.
+- **The dialog has a Details box.** It shows the connection's own log
+  (candidates, state changes, candidates added later) and ends with the
+  live states, refreshed every 400 ms while open, with "Copy details" —
+  a stuck connection can be reported without a console. `rtc.rs` keeps the
+  log (a `RefCell<Vec<String>>` on `Transport`), `ui.rs` displays it.
 - **The host is the authority; the guest asks.** Host = White, guest =
   Black. The host sends the whole game (`Message::State`, the engine's own
   stored form, rebuilt by replay on the guest) after every change; the guest

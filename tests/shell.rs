@@ -597,10 +597,26 @@ fn the_link_dialog_is_in_the_shell() {
         "id=\"link-paste-label\"",
         "<textarea id=\"link-entry\"",
         "<button id=\"link-send\" type=\"button\">Connect</button>",
+        "<details class=\"link-details\">",
+        "<textarea id=\"link-log\"",
+        "<button id=\"link-copy-log\" type=\"button\">Copy details</button>",
         "<button id=\"link-close\" type=\"button\">Close</button>",
     ] {
         assert!(page.contains(required), "the shell is missing {required}");
     }
+    // The details box is read-only too: it reports the connection, it is not
+    // something typed into.
+    let log_box = page
+        .split_once("<textarea id=\"link-log\"")
+        .expect("the details box")
+        .1
+        .split_once('>')
+        .expect("the tag closes")
+        .0;
+    assert!(
+        log_box.contains("readonly"),
+        "the details box must be read-only"
+    );
     // The code box is read-only: it shows what was received or made, never
     // something typed into it. The paste box is the one that takes a code.
     let code_box = page

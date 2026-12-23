@@ -108,6 +108,18 @@ pub fn decode(code: &str) -> Option<Endpoints> {
 /// `a=setup:active`). The joiner becoming the DTLS client and the offerer the
 /// server is the standard pairing; the two `setup` values must disagree about
 /// who is client, and these two do.
+///
+/// The **offer** leaves the host candidates out on purpose. A browser that
+/// sees a reachable host address in the remote offer prunes ICE gathering —
+/// it keeps the local path and never asks STUN — so the answerer's code came
+/// out with only an mDNS `.local` name and no public address. On one machine
+/// that .local name still resolves and the two connect; on two devices it
+/// resolves to nothing and the attempt sits in "connecting". The answerer is
+/// therefore offered the STUN-reflexive addresses only and gathers its own
+/// public address; the host candidates the code also carries are handed to
+/// the connection afterwards as remote candidates, once gathering is done
+/// ([`host_candidates`]). The **answer** keeps every candidate: the host has
+/// already gathered its full set and nothing prunes it.
 #[must_use]
 pub fn sdp_for(endpoints: &Endpoints, answering: bool) -> String {
     let mut out = String::from(
@@ -137,6 +149,11 @@ pub fn sdp_for(endpoints: &Endpoints, answering: bool) -> String {
     let mut host_priority: u32 = 2_122_260_223;
     let mut srflx_priority: u32 = 1_686_052_607;
     for (foundation, candidate) in (1..).zip(endpoints.candidates.iter()) {
+        // The offerer's host candidates are withheld from the offer — see
+        // the doc comment: they would make the answerer prune its gathering.
+        if !answering && candidate.kind == CandidateKind::Host {
+            continue;
+        }
         let (kind, priority) = match candidate.kind {
             CandidateKind::Host => {
                 let priority = host_priority;
@@ -167,6 +184,35 @@ pub fn sdp_for(endpoints: &Endpoints, answering: bool) -> String {
     }
     out.push_str("a=end-of-candidates\r\n");
     out
+}
+
+/// The host candidates in `endpoints` as `candidate:` strings, to be fed to
+/// `addIceCandidate` once the offer or answer is in place.
+///
+/// These are the lines [`sdp_for`] leaves out of an offer so the answerer
+/// does not prune its gathering; the far side adds them afterwards, and a
+/// pair over the local network can still be chosen.
+#[must_use]
+pub fn host_candidates(endpoints: &Endpoints) -> Vec<String> {
+    endpoints
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.kind == CandidateKind::Host)
+        .enumerate()
+        .map(|(index, candidate)| {
+            let address = match &candidate.address {
+                Address::Name(name) => name.clone(),
+                Address::V4(octets) => {
+                    format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
+                }
+            };
+            format!(
+                "candidate:{} 1 udp 2122260223 {address} {} typ host",
+                index + 1,
+                candidate.port
+            )
+        })
+        .collect()
 }
 
 /// Pull the fields a data channel needs out of one browser's SDP.
@@ -817,21 +863,56 @@ mod tests {
             "a=fingerprint:sha-256 91:19:1E:54:66:53:2B:CC:42:43:89:09:E0:FE:82:4A:01:EB:7D:CD:B5:25:7F:EF:4D:D1:73:01:D5:07:3F:D0\r\n"
         ));
         assert!(offer.contains("a=setup:actpass\r\n"));
-        assert!(offer.contains("a=candidate:1 1 udp 2122260223 c3e2b85c-a331-4d73-9393-f332da6ccc69.local 51881 typ host\r\n"));
+        // The offer withholds host candidates: a browser that saw one would
+        // prune its own gathering and lose its public address.
+        assert!(
+            !offer.contains(" typ host"),
+            "the offer must not carry host candidates: {offer}"
+        );
+        assert!(offer.contains("a=setup:actpass\r\n"));
         assert!(offer.contains("a=candidate:2 1 udp 1686052607 140.228.37.205 46223 typ srflx raddr 0.0.0.0 rport 0\r\n"));
         assert!(offer.contains("a=end-of-candidates\r\n"));
+        // The answer carries everything, host candidates included.
         let answer = sdp_for(&e, true);
         assert!(answer.contains("a=setup:active\r\n"));
         assert!(!answer.contains("a=setup:actpass"));
+        assert!(answer.contains(" typ host"));
+    }
+
+    #[test]
+    fn the_withheld_host_candidates_are_handed_over_separately() {
+        let e = endpoints();
+        let hosts = host_candidates(&e);
+        assert_eq!(
+            hosts,
+            vec!["candidate:1 1 udp 2122260223 c3e2b85c-a331-4d73-9393-f332da6ccc69.local 51881 typ host".to_owned()]
+        );
+        // Only a host candidate is handed over: the srflx one was in the offer.
+        assert_eq!(hosts.len(), 1);
+        assert!(hosts[0].contains(" typ host"));
     }
 
     #[test]
     fn a_rebuilt_sdp_parses_back_to_the_same_endpoints() {
         let e = endpoints();
-        for answering in [false, true] {
-            let rebuilt = sdp_for(&e, answering);
-            assert_eq!(parse_sdp(&rebuilt).expect("parses back"), e);
-        }
+        // The answer carries every candidate, so it parses back whole.
+        let answer = sdp_for(&e, true);
+        assert_eq!(parse_sdp(&answer).expect("parses back"), e);
+        // The offer leaves the host candidates out; what parses back is the
+        // same endpoints minus those, and they come back through
+        // `host_candidates` when it is their turn to be added.
+        let offer = sdp_for(&e, false);
+        let parsed = parse_sdp(&offer).expect("parses back");
+        let expected: Vec<Candidate> = e
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.kind != CandidateKind::Host)
+            .cloned()
+            .collect();
+        assert_eq!(parsed.candidates, expected);
+        assert_eq!(parsed.ufrag, e.ufrag);
+        assert_eq!(parsed.pwd, e.pwd);
+        assert_eq!(parsed.fingerprint, e.fingerprint);
     }
 
     #[test]

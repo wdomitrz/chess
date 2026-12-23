@@ -91,6 +91,14 @@
     <textarea id="link-entry" rows="3"></textarea>
     <button id="link-send" type="button">Connect</button>
   </div>
+  <!-- What the attempt has done so far, for a connection that will not come
+       up: readable, and one button to copy it for a report. Closed by
+       default — a working game never needs it. -->
+  <details class="link-details">
+    <summary>Details</summary>
+    <textarea id="link-log" rows="4" readonly></textarea>
+    <button id="link-copy-log" type="button">Copy details</button>
+  </details>
   <div class="link-row">
     <button id="link-close" type="button">Close</button>
   </div>

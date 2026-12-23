@@ -303,6 +303,8 @@ struct Shell {
     link_entry: web_sys::HtmlTextAreaElement,
     link_send: HtmlButtonElement,
     link_close: HtmlButtonElement,
+    link_log: web_sys::HtmlTextAreaElement,
+    link_copy_log: HtmlButtonElement,
 }
 
 /// Find the elements the shell promises, by id.
@@ -347,6 +349,8 @@ fn gather(document: &Document) -> Result<Shell, JsValue> {
         link_entry: text_area_by_id(document, "link-entry")?,
         link_send: button_by_id(document, "link-send")?,
         link_close: button_by_id(document, "link-close")?,
+        link_log: text_area_by_id(document, "link-log")?,
+        link_copy_log: button_by_id(document, "link-copy-log")?,
     })
 }
 
@@ -983,6 +987,34 @@ fn push_state(state: &Rc<RefCell<App>>) {
 /// host makes a code, the guest answers it with one of their own, the host
 /// pastes that back, and the channel opens. Every step writes its status line
 /// into `#link-status` and shows the one block of the dialog that step needs.
+/// Refresh the Details box while the dialog is open, so the log and the
+/// connection state it ends with keep up as the attempt progresses. One
+/// interval per page: opening the dialog again reuses it, and it idles while
+/// the dialog is closed.
+fn start_log_refresh(shell: &Shell, state: &Rc<RefCell<App>>) {
+    thread_local! {
+        static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if RUNNING.with(std::cell::Cell::get) {
+        return;
+    }
+    RUNNING.with(|running| running.set(true));
+    let drawn = shell.clone();
+    let tapped = Rc::clone(state);
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        if drawn.link_dialog.open() {
+            refresh_log(&drawn, &tapped);
+        }
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            400,
+        );
+    }
+    callback.forget();
+}
+
 fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
     // The button in the tools row opens the dialog.
     {
@@ -994,8 +1026,9 @@ fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
             } else {
                 "Create a code to invite the other player, or enter the code they sent you."
             };
-            link_panel(&drawn, status, None, None, None);
+            link_panel(&drawn, &tapped, status, None, None, None);
             let _ = drawn.link_dialog.show_modal();
+            start_log_refresh(&drawn, &tapped);
         });
         if let Err(error) = shell
             .link_open
@@ -1095,6 +1128,33 @@ fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
         closure.forget();
     }
 
+    // "Copy details": put the connection log on the clipboard, selecting it
+    // instead when the clipboard is refused.
+    {
+        let drawn: Shell = shell.clone();
+        let closure = Closure::<dyn FnMut()>::new(move || {
+            let text = drawn.link_log.value();
+            if text.is_empty() {
+                return;
+            }
+            drawn.link_log.select();
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let promise = window.navigator().clipboard().write_text(&text);
+            spawn_local(async move {
+                let _ = JsFuture::from(promise).await;
+            });
+        });
+        if let Err(error) = shell
+            .link_copy_log
+            .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref())
+        {
+            warn("could not bind #link-copy-log", &error);
+        }
+        closure.forget();
+    }
+
     // "Connect": take the code in the paste box. What it means depends on
     // which side of the exchange this page is: a host is completing its
     // connection, a guest is making its answer.
@@ -1120,15 +1180,31 @@ fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
     }
 }
 
+/// Put the connection's own log into the dialog's "Details" box.
+///
+/// Nothing is recorded for a page that never tried to link, so the box stays
+/// empty and the step shows nothing to read.
+fn refresh_log(shell: &Shell, state: &Rc<RefCell<App>>) {
+    let text = state
+        .borrow()
+        .link
+        .transport
+        .as_ref()
+        .map_or_else(String::new, |transport| transport.details());
+    shell.link_log.set_value(&text);
+}
+
 /// Write the dialog's current step: its status line, the code block if this
 /// step shows one, and the paste block if it asks for one.
 fn link_panel(
     shell: &Shell,
+    state: &Rc<RefCell<App>>,
     status: &str,
     code: Option<(&str, &str)>,
     paste: Option<(&str, &str)>,
     start: Option<bool>,
 ) {
+    refresh_log(shell, state);
     set_text(&shell.link_status, status);
     if let Some(visible) = start {
         set_hidden(&shell.link_start, !visible);
@@ -1170,7 +1246,14 @@ fn set_hidden(element: &Element, hidden: bool) {
 
 /// Host: make the offer, wait for its candidates, show the code.
 fn start_host(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
-    link_panel(shell, "Preparing a code\u{2026}", None, None, Some(false));
+    link_panel(
+        shell,
+        state,
+        "Preparing a code\u{2026}",
+        None,
+        None,
+        Some(false),
+    );
     let weak = Rc::downgrade(state);
     let shell_for_message = shell.clone();
     let window_for_message: Window = window.clone();
@@ -1200,6 +1283,7 @@ fn start_host(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
             warn("could not start the connection", &error);
             link_panel(
                 shell,
+                state,
                 "This browser could not open a connection.",
                 None,
                 None,
@@ -1226,6 +1310,7 @@ fn start_host(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
             Ok(code) => {
                 link_panel(
                     &drawn,
+                    &tapped,
                     "Send this code to the other player. Then paste the code they send back.",
                     Some(("Your code", &code)),
                     Some(("The code they send back", "Connect")),
@@ -1237,6 +1322,7 @@ fn start_host(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
                 warn("could not make a connection code", &error);
                 link_panel(
                     &drawn,
+                    &tapped,
                     "Could not make a code. Try again.",
                     None,
                     None,
@@ -1278,6 +1364,7 @@ fn start_guest(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
             warn("could not start the connection", &error);
             link_panel(
                 shell,
+                state,
                 "This browser could not open a connection.",
                 None,
                 None,
@@ -1299,6 +1386,7 @@ fn start_guest(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
     }
     link_panel(
         shell,
+        state,
         "Paste the code you were sent.",
         None,
         Some(("The code you were sent", "Connect")),
@@ -1349,6 +1437,7 @@ fn accept_code(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window, code: &
                     Ok(answer) => {
                         link_panel(
                             &drawn,
+                            &tapped,
                             "Send this code back to the other player. The game connects when they use it.",
                             Some(("Your code", &answer)),
                             None,

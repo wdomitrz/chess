@@ -474,6 +474,22 @@ h1 {
 .link button:active { filter: brightness(.92); }
 .link button:disabled { opacity: .42; cursor: default; filter: none; }
 
+/* The connection's own log, closed until something needs looking into. */
+.link-details {
+  margin: .4rem 0 .5rem;
+  color: var(--muted);
+  font-size: .78rem;
+}
+
+.link-details summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.link-details textarea {
+  margin-top: .3rem;
+}
+
 
 /* Never remove a focus ring without replacing it with something at least as
    visible. */

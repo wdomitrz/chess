@@ -50,6 +50,10 @@ cannot answer, the two devices on the same network still connect. Connection
 codes are ~160 characters, and they are made for one game: closing the page
 ends the connection.
 
+If a connection will not come up, open **Link game** again and unfold
+**Details** in the panel: it lists what the attempt has done so far, and
+**Copy details** puts that on the clipboard to send on.
+
 ## Rules coverage
 
 Enforced: how each piece moves and captures, check, checkmate and
