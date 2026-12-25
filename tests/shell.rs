@@ -597,6 +597,8 @@ fn the_link_dialog_is_in_the_shell() {
         "id=\"link-paste-label\"",
         "<textarea id=\"link-entry\"",
         "<button id=\"link-send\" type=\"button\">Connect</button>",
+        "id=\"link-relay\"",
+        "<button id=\"link-via-relay\" type=\"button\">Use relay instead</button>",
         "<details class=\"link-details\">",
         "<textarea id=\"link-log\"",
         "<button id=\"link-copy-log\" type=\"button\">Copy details</button>",
@@ -696,6 +698,78 @@ fn the_link_codes_are_made_in_parallel_and_not_in_turn() {
     assert!(
         rtc.contains("link::Setup::Active") && rtc.contains("link::Setup::Passive"),
         "the DTLS role is fixed by seat: guest active, host passive"
+    );
+}
+
+/// The relay fallback exists exactly for the network the direct link cannot
+/// cross: two phones on mobile data behind carrier NAT. Both players already
+/// hold the two connection codes, so the room is derived from those (no
+/// extra secret), sealed with AES-GCM before it reaches a public broker, and
+/// started either by choosing "Use relay instead" or on its own after the
+/// direct link gives up.
+#[test]
+fn the_relay_fallback_is_wired_and_sealed_before_it_leaves() {
+    let page = shell();
+    assert!(page.contains("id=\"link-relay\""));
+    assert!(page.contains("Use relay instead"));
+
+    let relay = std::fs::read_to_string(root().join("src/relay.rs")).expect("src/relay.rs");
+    let relay = strip_rust_comments(&relay);
+    for required in [
+        "fn from_codes(",
+        "fn topic(",
+        "fn key(",
+        "fn seal(",
+        "fn open(",
+        "Aes256Gcm::new(",
+        "encrypt(",
+        "decrypt(",
+        "Sha256::new(",
+    ] {
+        assert!(
+            relay.contains(required),
+            "src/relay.rs must define {required}: the room comes from the two \
+             codes and every message is sealed before it reaches the broker"
+        );
+    }
+    // The room's topic is a hash of the codes, never the codes themselves.
+    assert!(
+        relay.contains("b\"chess-relay1 topic\"") && relay.contains("b\"chess-relay1 key\""),
+        "topic and key derive from the room under separate domain strings"
+    );
+
+    let mqtt = std::fs::read_to_string(root().join("src/mqtt.rs")).expect("src/mqtt.rs");
+    let mqtt = strip_rust_comments(&mqtt);
+    assert!(
+        mqtt.contains("broker.hivemq.com") && mqtt.contains("broker.emqx.io"),
+        "two public brokers, so one being down does not strand the players"
+    );
+    assert!(
+        mqtt.contains("WebSocket::new_with_str") && mqtt.contains("\"mqtt\""),
+        "the relay is MQTT over WebSocket: ordinary HTTPS traffic a phone allows"
+    );
+    // Every payload published is the output of `relay::seal`, never a raw
+    // message: the broker must never see plaintext.
+    assert!(
+        mqtt.contains("relay::seal(")
+            && mqtt.contains("relay::open(")
+            && !mqtt.contains("send(text)"),
+        "the relay must seal every payload and open what it receives"
+    );
+
+    let rust = std::fs::read_to_string(root().join("src/ui.rs")).expect("src/ui.rs");
+    let code = strip_rust_comments(&rust);
+    assert!(
+        code.contains("Room::from_codes("),
+        "the relay room must be derived from the two codes the players shared"
+    );
+    assert!(
+        code.contains("fn start_relay(") && code.contains("RelayLink::open("),
+        "the dialog must start the relay fallback"
+    );
+    assert!(
+        code.contains("DIRECT_WAIT_MS"),
+        "a direct link that never comes up must be given up on, not waited out"
     );
 }
 
