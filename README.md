@@ -50,6 +50,16 @@ cannot answer, the two devices on the same network still connect. Connection
 codes are ~160 characters, and they are made for one game: closing the page
 ends the connection.
 
+On many mobile networks the two phones sit behind carrier NAT that gives
+every connection a different public port, so no direct path exists. When
+that happens — the direct link fails, or has not come up after a few seconds
+— the page switches to a **relay**: the same messages, sealed with a key
+derived from your two codes (so the relay cannot read them), go through a
+free public broker instead. You can also tap **Use relay instead** directly
+once both codes are in. The room is derived from the two codes you already
+exchanged — nothing extra to send — and the status line says "Connected
+through a relay".
+
 If a connection will not come up, open **Link game** again and unfold
 **Details** in the panel: it lists what the attempt has done so far, and
 **Copy details** puts that on the clipboard to send on.

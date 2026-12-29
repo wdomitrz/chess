@@ -24,6 +24,8 @@ use crate::chess::{
 use std::fmt::Write as _;
 
 use crate::link::{self, Message};
+use crate::mqtt::RelayLink;
+use crate::relay::{Room, Side as RelaySide};
 use crate::rtc::{Seat, Transport};
 
 /// The number of squares on a side, said once because the board is built from
@@ -38,6 +40,11 @@ const BUTTON_IDS: [&str; 3] = ["new", "undo", "resign"];
 /// recomputes from its anchor rather than accumulating, so this is display
 /// smoothing only — and tenths of a second is all the readings show.
 const CLOCK_TICK_MS: i32 = 100;
+
+/// How long to wait for the direct link before trying the relay instead.
+/// Longer than any working WebRTC connection takes to come up, short enough
+/// that two players do not sit staring at "Connecting…".
+const DIRECT_WAIT_MS: f64 = 15_000.0;
 
 /// The `localStorage` key the chosen time control is remembered under, so a
 /// control picked before the first move survives a reload the way one picked
@@ -71,19 +78,83 @@ enum Role {
     Guest,
 }
 
+/// A live channel to the other player: the direct WebRTC link, or the
+/// relay fallback that carries the same messages through a public broker
+/// when no direct path can be opened (two phones behind carrier NAT).
+#[derive(Clone)]
+enum Live {
+    /// The direct WebRTC data channel.
+    Direct(Rc<Transport>),
+    /// The relay fallback.
+    Relay(Rc<RelayLink>),
+}
+
+impl Live {
+    /// Send one message text, if the channel is ready.
+    fn send(&self, text: &str) -> bool {
+        match self {
+            Self::Direct(transport) => transport.send(text),
+            Self::Relay(relay) => relay.send(text),
+        }
+    }
+
+    /// The channel's own log, for the Details box.
+    fn details(&self) -> String {
+        match self {
+            Self::Direct(transport) => transport.details(),
+            Self::Relay(relay) => relay.details(),
+        }
+    }
+
+    /// The channel's state as a word.
+    fn connection_state(&self) -> &'static str {
+        match self {
+            Self::Direct(transport) => transport.connection_state(),
+            Self::Relay(relay) => relay.connection_state(),
+        }
+    }
+
+    /// Whether the channel is the relay.
+    fn is_relay(&self) -> bool {
+        matches!(self, Self::Relay(_))
+    }
+
+    /// Hang up.
+    fn close(&self) {
+        match self {
+            Self::Direct(transport) => transport.close(),
+            Self::Relay(relay) => relay.close(),
+        }
+    }
+}
+
 /// The link this page has, if any.
 struct Link {
     role: Option<Role>,
-    transport: Option<Rc<Transport>>,
+    live: Option<Live>,
     connected: bool,
+    /// This side's own connection code (direct link), kept so the relay
+    /// room can be derived from the two codes.
+    own_code: Option<String>,
+    /// The other side's code, once pasted.
+    peer_code: Option<String>,
+    /// The relay fallback was started (so the failure path starts it once).
+    fallback_started: bool,
+    /// When the peer's code was accepted (`now_ms()`), so a direct link that
+    /// never comes up can be given up on after a while.
+    connect_started_ms: f64,
 }
 
 impl Link {
     const fn none() -> Self {
         Self {
             role: None,
-            transport: None,
+            live: None,
             connected: false,
+            own_code: None,
+            peer_code: None,
+            fallback_started: false,
+            connect_started_ms: 0.0,
         }
     }
 }
@@ -130,13 +201,13 @@ impl App {
 
     /// Whether the link is up and messages can be sent.
     fn linked(&self) -> bool {
-        self.link.connected && self.link.transport.is_some()
+        self.link.connected && self.link.live.is_some()
     }
 
     /// Send `text` over the link if there is an open one.
     fn send(&self, text: &str) -> bool {
-        match &self.link.transport {
-            Some(transport) if self.link.connected => transport.send(text),
+        match &self.link.live {
+            Some(live) if self.link.connected => live.send(text),
             _ => false,
         }
     }
@@ -303,6 +374,8 @@ struct Shell {
     link_entry: web_sys::HtmlTextAreaElement,
     link_send: HtmlButtonElement,
     link_close: HtmlButtonElement,
+    link_relay: Element,
+    link_via_relay: HtmlButtonElement,
     link_log: web_sys::HtmlTextAreaElement,
     link_copy_log: HtmlButtonElement,
 }
@@ -349,6 +422,8 @@ fn gather(document: &Document) -> Result<Shell, JsValue> {
         link_entry: text_area_by_id(document, "link-entry")?,
         link_send: button_by_id(document, "link-send")?,
         link_close: button_by_id(document, "link-close")?,
+        link_relay: required(document, "link-relay")?,
+        link_via_relay: button_by_id(document, "link-via-relay")?,
         link_log: text_area_by_id(document, "link-log")?,
         link_copy_log: button_by_id(document, "link-copy-log")?,
     })
@@ -1002,10 +1077,12 @@ fn start_log_refresh(shell: &Shell, state: &Rc<RefCell<App>>) {
     let drawn = shell.clone();
     let tapped = Rc::clone(state);
     let callback = Closure::<dyn FnMut()>::new(move || {
+        // The relay fallback must switch whether or not the dialog is still
+        // on screen; the dialog's own boxes are only touched while it is.
+        report_failure(&drawn, &tapped);
         if drawn.link_dialog.open() {
             refresh_stats(&tapped);
             refresh_log(&drawn, &tapped);
-            report_failure(&drawn, &tapped);
         }
     });
     if let Some(window) = web_sys::window() {
@@ -1017,28 +1094,119 @@ fn start_log_refresh(shell: &Shell, state: &Rc<RefCell<App>>) {
     callback.forget();
 }
 
-/// Replace "Connecting…" with a plain failure sentence once the connection
-/// has failed, so nobody waits on a dead attempt: the Details box below
-/// carries the evidence.
+/// The direct link has given up: try the relay instead.
+///
+/// Two phones on mobile data cannot open a direct WebRTC path between them
+/// (symmetric carrier NAT answers every destination with a fresh port, so
+/// every ICE pair ends `sent N, recv 0`). Both players already hold the two
+/// connection codes, so the relay room is derived from them — no extra
+/// secret and no new instruction. If the relay is already running, or the
+/// other player's code is not in yet, this only reports the failure.
 fn report_failure(shell: &Shell, state: &Rc<RefCell<App>>) {
-    let (role, transport) = {
+    let (live, own, peer, started, connected) = {
         let app = state.borrow();
-        (app.link.role, app.link.transport.clone())
+        (
+            app.link.live.clone(),
+            app.link.own_code.clone(),
+            app.link.peer_code.clone(),
+            app.link.fallback_started,
+            app.link.connected,
+        )
     };
-    if role.is_none() || state.borrow().linked() {
+    let Some(live) = live else {
+        return;
+    };
+    if connected || live.is_relay() {
         return;
     }
-    let Some(transport) = transport else {
+    // A link that cannot be punched through does not always reach
+    // "failed": with UDP blocked ICE stays at "checking" indefinitely, so
+    // give it a deadline as well — a quarter minute is far longer than a
+    // working direct connection needs.
+    let elapsed = now_ms() - state.borrow().link.connect_started_ms;
+    let failed = matches!(live.connection_state(), "failed" | "disconnected")
+        || (state.borrow().link.connect_started_ms > 0.0 && elapsed > DIRECT_WAIT_MS);
+    if !failed {
         return;
-    };
-    let failed = matches!(transport.connection_state(), "failed" | "disconnected");
+    }
+    // Both codes are in: the relay room is derivable, so switch to it once.
+    // Without the other player's code there is no room and nothing to do
+    // but say so.
+    if !started {
+        if let (Some(own), Some(peer)) = (own, peer) {
+            start_relay(shell, state, &own, &peer, true);
+            return;
+        }
+    }
     let status = shell.link_status.text_content().unwrap_or_default();
-    if failed && status.starts_with("Connecting") {
+    if status.starts_with("Connecting") {
         set_text(
             &shell.link_status,
             "Could not reach the other device. Both players can retry with a new code, and Details below says what happened.",
         );
     }
+}
+
+/// Switch this link to the relay: a sealed-envelope session on the room
+/// derived from the two connection codes, through a public broker.
+fn start_relay(shell: &Shell, state: &Rc<RefCell<App>>, own: &str, peer: &str, automatic: bool) {
+    let Some(role) = state.borrow().link.role else {
+        return;
+    };
+    let room = Room::from_codes(own, peer);
+    let side = match role {
+        Role::Host => RelaySide::Host,
+        Role::Guest => RelaySide::Guest,
+    };
+    {
+        let mut app = state.borrow_mut();
+        app.link.fallback_started = true;
+        app.link.connected = false;
+    }
+
+    let weak = Rc::downgrade(state);
+    let shell_for_message = shell.clone();
+    let window_for_message = web_sys::window();
+    let on_message = Rc::new(move |text: String| {
+        if let (Some(state), Some(window)) = (weak.upgrade(), &window_for_message) {
+            on_message(&shell_for_message, &state, window, &text);
+        }
+    });
+    let shell_for_open = shell.clone();
+    let state_for_open = Rc::clone(state);
+    let on_open = Rc::new(move || {
+        if let Some(window) = web_sys::window() {
+            on_open(&shell_for_open, &state_for_open, &window);
+        }
+    });
+    let shell_for_closed = shell.clone();
+    let state_for_closed = Rc::clone(state);
+    let on_closed = Rc::new(move || {
+        set_text(
+            &shell_for_closed.link_status,
+            "The other device dropped off the relay.",
+        );
+        let mut app = state_for_closed.borrow_mut();
+        app.link.connected = false;
+    });
+    let relay = RelayLink::open(room, side, on_message, on_open, on_closed);
+    let relay = Rc::new(relay);
+    {
+        let mut app = state.borrow_mut();
+        if let Some(previous) = &app.link.live {
+            previous.close();
+        }
+        app.link.live = Some(Live::Relay(Rc::clone(&relay)));
+    }
+    set_text(
+        &shell.link_status,
+        if automatic {
+            "No direct path between the devices could be opened. Waiting for the other player on the relay\u{2026}"
+        } else {
+            "Waiting for the other player on the relay\u{2026}"
+        },
+    );
+    refresh_log(shell, state);
 }
 
 fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
@@ -1181,6 +1349,31 @@ fn bind_link(window: &Window, shell: &Shell, state: &Rc<RefCell<App>>) {
         closure.forget();
     }
 
+    // "Use relay instead": start the relay from the two codes the players
+    // already exchanged — for two phones that cannot reach each other.
+    {
+        let drawn: Shell = shell.clone();
+        let tapped: Rc<RefCell<App>> = Rc::clone(state);
+        let closure = Closure::<dyn FnMut()>::new(move || {
+            let (own, peer) = {
+                let app = tapped.borrow();
+                (app.link.own_code.clone(), app.link.peer_code.clone())
+            };
+            if let (Some(own), Some(peer)) = (own, peer) {
+                if !tapped.borrow().link.fallback_started {
+                    start_relay(&drawn, &tapped, &own, &peer, false);
+                }
+            }
+        });
+        if let Err(error) = shell
+            .link_via_relay
+            .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref())
+        {
+            warn("could not bind #link-via-relay", &error);
+        }
+        closure.forget();
+    }
+
     // "Connect": take the code in the paste box. What it means depends on
     // which side of the exchange this page is: a host is completing its
     // connection, a guest is making its answer.
@@ -1214,11 +1407,18 @@ fn refresh_log(shell: &Shell, state: &Rc<RefCell<App>>) {
     let mut text = state
         .borrow()
         .link
-        .transport
+        .live
         .as_ref()
-        .map_or_else(String::new, |transport| transport.details());
+        .map_or_else(String::new, Live::details);
     let pairs = PAIRS.with(|pairs| pairs.borrow().clone());
-    if !pairs.is_empty() {
+    if !pairs.is_empty()
+        && state
+            .borrow()
+            .link
+            .live
+            .as_ref()
+            .is_some_and(|live| !live.is_relay())
+    {
         text.push_str("\npairs:\n");
         text.push_str(&pairs);
     }
@@ -1235,8 +1435,8 @@ thread_local! {
 /// is open. A failed link is diagnosed from these lines: whether a pair was
 /// ever tried, and whether any answer came back.
 fn refresh_stats(state: &Rc<RefCell<App>>) {
-    let transport = state.borrow().link.transport.clone();
-    let Some(transport) = transport else {
+    let live = state.borrow().link.live.clone();
+    let Some(Live::Direct(transport)) = live else {
         return;
     };
     spawn_local(async move {
@@ -1286,6 +1486,16 @@ fn link_panel(
     }
 }
 
+/// Show the "Use relay instead" row once both connection codes are known:
+/// the relay room is derived from the two, so it can only start then.
+fn sync_relay_button(shell: &Shell, state: &Rc<RefCell<App>>) {
+    let ready = {
+        let app = state.borrow();
+        app.link.own_code.is_some() && app.link.peer_code.is_some()
+    };
+    set_hidden(&shell.link_relay, !ready);
+}
+
 /// Show or hide an element through the `hidden` attribute.
 fn set_hidden(element: &Element, hidden: bool) {
     if let Some(element) = element.dyn_ref::<web_sys::HtmlElement>() {
@@ -1314,6 +1524,7 @@ fn start_side(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window, role: Ro
     let state_for_open = Rc::clone(state);
     let window_for_open: Window = window.clone();
     let shell_for_closed = shell.clone();
+    let state_for_closed = Rc::clone(state);
     let seat = match role {
         Role::Host => Seat::Host,
         Role::Guest => Seat::Guest,
@@ -1329,10 +1540,20 @@ fn start_side(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window, role: Ro
             on_open(&shell_for_open, &state_for_open, &window_for_open);
         }),
         Rc::new(move || {
-            set_text(
-                &shell_for_closed.link_status,
-                "The other device disconnected.",
-            );
+            // A direct link that dies after the fallback took over must not
+            // overwrite the relay's status line.
+            let relay = state_for_closed
+                .borrow()
+                .link
+                .live
+                .as_ref()
+                .is_some_and(Live::is_relay);
+            if !relay {
+                set_text(
+                    &shell_for_closed.link_status,
+                    "The other device disconnected.",
+                );
+            }
         }),
     );
     let transport = match transport {
@@ -1352,20 +1573,26 @@ fn start_side(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window, role: Ro
     };
     {
         let mut app = state.borrow_mut();
-        if let Some(previous) = &app.link.transport {
+        if let Some(previous) = &app.link.live {
             previous.close();
         }
         app.link = Link {
             role: Some(role),
-            transport: Some(Rc::clone(&transport)),
+            live: Some(Live::Direct(Rc::clone(&transport))),
             connected: false,
+            own_code: None,
+            peer_code: None,
+            fallback_started: false,
+            connect_started_ms: 0.0,
         };
     }
+    start_log_refresh(shell, state);
     let drawn = shell.clone();
     let tapped: Rc<RefCell<App>> = Rc::clone(state);
     spawn_local(async move {
         match transport.offer().await {
             Ok(code) => {
+                tapped.borrow_mut().link.own_code = Some(code.clone());
                 link_panel(
                     &drawn,
                     &tapped,
@@ -1374,6 +1601,7 @@ fn start_side(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window, role: Ro
                     Some(("The code they sent you", "Connect")),
                     Some(false),
                 );
+                sync_relay_button(&drawn, &tapped);
             }
             Err(error) => {
                 warn("could not make a connection code", &error);
@@ -1396,15 +1624,24 @@ fn start_side(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window, role: Ro
 /// answer to this side's own offer. Neither waits for the other to go first.
 fn accept_code(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window, code: &str) {
     let code = code.to_owned();
-    let transport = state.borrow().link.transport.clone();
-    let Some(transport) = transport else {
+    let live = state.borrow().link.live.clone();
+    let Some(Live::Direct(transport)) = live else {
         return;
     };
     let drawn = shell.clone();
+    let tapped = Rc::clone(state);
     let handler_window = window.clone();
     spawn_local(async move {
         match transport.accept(&code).await {
-            Ok(()) => set_text(&drawn.link_status, "Connecting\u{2026}"),
+            Ok(()) => {
+                {
+                    let mut app = tapped.borrow_mut();
+                    app.link.peer_code = Some(code);
+                    app.link.connect_started_ms = now_ms();
+                }
+                set_text(&drawn.link_status, "Connecting\u{2026}");
+                sync_relay_button(&drawn, &tapped);
+            }
             Err(error) => {
                 warn("could not use that code", &error);
                 set_text(
@@ -1419,10 +1656,11 @@ fn accept_code(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window, code: &
 
 /// The channel opened: both devices are connected.
 fn on_open(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
-    {
+    let relay = {
         let mut app = state.borrow_mut();
         app.link.connected = true;
-    }
+        app.link.live.as_ref().is_some_and(Live::is_relay)
+    };
     let seat = match state.borrow().link.role {
         Some(Role::Host) => "White",
         Some(Role::Guest) => "Black",
@@ -1430,7 +1668,11 @@ fn on_open(shell: &Shell, state: &Rc<RefCell<App>>, window: &Window) {
     };
     set_text(
         &shell.link_status,
-        &format!("Connected. You play {seat}. Close this and play."),
+        &if relay {
+            format!("Connected through a relay. You play {seat}. Close this and play.")
+        } else {
+            format!("Connected. You play {seat}. Close this and play.")
+        },
     );
     // The host announces the game as it stands; the guest waits for it.
     if state.borrow().link.role == Some(Role::Host) {

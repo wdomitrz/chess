@@ -20,6 +20,12 @@ resvg = { version = "0.48", default-features = false }
 tiny-skia = "0.12"
 serde_json = "1"
 
+[dependencies]
+# The relay fallback's cryptography: pure Rust, no C toolchain, small in the
+# wasm. Used on both targets — the protocol is host-tested.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+sha2 = { version = "0.10", default-features = false }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # A caret, not an exact pin: `wasm-bindgen-futures`, `js-sys` and `web-sys`
 # each depend on one exact `wasm-bindgen`, so `Cargo.lock` decides the version
@@ -44,7 +50,7 @@ web-sys = { version = "0.3", features = [
   "RtcSessionDescription", "RtcSessionDescriptionInit", "RtcIceGatheringState",
   "RtcPeerConnectionIceEvent", "RtcIceCandidate", "RtcIceCandidateInit",
   "RtcPeerConnectionState", "RtcIceConnectionState",
-  "RtcStatsReport"
+  "RtcStatsReport", "WebSocket", "BinaryType", "CloseEvent", "Crypto"
 ] }
 
 [lints.rust]
